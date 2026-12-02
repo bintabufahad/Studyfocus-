@@ -1184,7 +1184,7 @@ export function sanitizeStudyCardsForSync(cards: StudySessionCard[]): StudySessi
   });
 }
 
-function migrateProfile(raw: UserProfile): UserProfile {
+export function migrateProfile(raw: UserProfile): UserProfile {
   const cards = normalizeStudyCards(raw.studyCards);
 
   if (

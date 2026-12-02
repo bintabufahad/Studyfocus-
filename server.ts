@@ -20,7 +20,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 function getAiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -270,7 +270,9 @@ interface StoredAccount {
   updatedAt: number;
 }
 
-const DATA_DIR = path.resolve(__dirname, '.focuspair-data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(__dirname, '.focuspair-data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
 const AUTH_SECRET_FILE = path.join(DATA_DIR, 'auth-secret.txt');
 

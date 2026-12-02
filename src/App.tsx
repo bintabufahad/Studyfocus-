@@ -57,6 +57,7 @@ import {
   loginWithPairCode,
   loginWithSyncKey,
   logoutAccount,
+  migrateProfile,
   normalizeStudyCards,
   recoverLegacyDeviceAccount,
   registerAccount,
@@ -72,6 +73,14 @@ import {
   toLocalDateKey,
   type ServerAccountResponse,
 } from './utils/profileStorage';
+import {
+  loadFirebaseUserWorkspace,
+  saveFirebaseUserWorkspace,
+  signInWithGoogleFirebase,
+  signOutGoogleFirebase,
+  subscribeFirebaseAuth,
+  testFirestoreConnection,
+} from './utils/firebaseClient';
 import { applyGoalCompletionReward, computeCyclePhaseForDay } from './utils/goalRewards';
 import { playCueSound } from './utils/soundCues';
 
@@ -147,10 +156,17 @@ export default function App() {
     return loaded[0].id;
   });
   const [authToken, setAuthToken] = useState<string | null>(() => loadAuthToken());
+  const [firebaseUser, setFirebaseUser] = useState<{
+    uid: string;
+    email: string | null;
+    displayName: string | null;
+  } | null>(null);
   const [isSyncingAccount, setIsSyncingAccount] = useState(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(
     () => loadProfiles().length === 0 && !loadAuthToken()
   );
+  const suppressNextFirebasePushRef = useRef(false);
+  const hasUnsyncedFirebaseRef = useRef(false);
 
   const activeProfile =
     profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null;
@@ -434,6 +450,86 @@ export default function App() {
     void pullCloudAccount(loadAuthToken(), true, false);
   }, [pullCloudAccount]);
 
+  // Verify Firestore connectivity & subscribe to Google Sign-In state
+  useEffect(() => {
+    void testFirestoreConnection();
+    const unsub = subscribeFirebaseAuth((user) => {
+      if (!user || !user.emailVerified) {
+        setFirebaseUser(null);
+        return;
+      }
+      setFirebaseUser({
+        uid: user.uid,
+        email: user.email,
+        displayName: user.displayName,
+      });
+
+      void (async () => {
+        try {
+          setIsSyncingAccount(true);
+          const loaded = await loadFirebaseUserWorkspace(user.uid);
+          const targetId = `firebase-${user.uid}`;
+          if (loaded.hasSavedData && loaded.profilePatch) {
+            const hydrated = migrateProfile({
+              ...createNewProfile(
+                loaded.name || user.displayName || 'FocusPair User',
+                targetId,
+                true
+              ),
+              ...loaded.profilePatch,
+              id: targetId,
+              name: loaded.name || loaded.profilePatch.name || user.displayName || 'FocusPair User',
+              isCloudAccount: true,
+            });
+            suppressNextFirebasePushRef.current = true;
+            setProfiles((prev) => [
+              hydrated,
+              ...prev.filter((p) => p.id !== targetId),
+            ]);
+            setActiveProfileId(targetId);
+            setIsProfileModalOpen(false);
+          } else {
+            const existingCurrent = loadProfiles();
+            const savedActiveId = loadActiveProfileId();
+            const seedSource =
+              existingCurrent.find((p) => p.id === savedActiveId) ?? existingCurrent[0];
+            const seedProfile = migrateProfile({
+              ...(seedSource ??
+                createNewProfile(
+                  user.displayName || 'FocusPair User',
+                  targetId,
+                  true
+                )),
+              id: targetId,
+              name:
+                seedSource?.name ||
+                user.displayName ||
+                user.email?.split('@')[0] ||
+                'FocusPair User',
+              isCloudAccount: true,
+            });
+            suppressNextFirebasePushRef.current = true;
+            setProfiles((prev) => [
+              seedProfile,
+              ...prev.filter((p) => p.id !== targetId),
+            ]);
+            setActiveProfileId(targetId);
+            await saveFirebaseUserWorkspace(
+              user.uid,
+              user.displayName || seedProfile.name,
+              seedProfile
+            );
+          }
+        } catch (err) {
+          console.error('Firebase workspace load failed:', err);
+        } finally {
+          setIsSyncingAccount(false);
+        }
+      })();
+    });
+    return () => unsub();
+  }, []);
+
   const cloudSyncCards = activeProfile?.isCloudAccount ? activeProfile.studyCards : null;
   const cloudSyncGoals = activeProfile?.isCloudAccount ? activeProfile.goals ?? [] : null;
   const cloudSyncChecklistTables = activeProfile?.isCloudAccount
@@ -497,7 +593,7 @@ export default function App() {
         lastCloudUpdatedAtRef.current = Date.now();
       }
       setIsSyncingAccount(false);
-    }, 450);
+    }, 1500);
 
     return () => window.clearTimeout(timer);
   }, [
@@ -551,6 +647,47 @@ export default function App() {
       window.removeEventListener('focus', handleFocusRefresh);
     };
   }, [activeProfile, authToken, pullCloudAccount]);
+
+  // Automatic debounced + pagehide Firestore sync when signed in with Google
+  useEffect(() => {
+    if (!firebaseUser || !activeProfile) return;
+    if (suppressNextFirebasePushRef.current) {
+      suppressNextFirebasePushRef.current = false;
+      return;
+    }
+    hasUnsyncedFirebaseRef.current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        setIsSyncingAccount(true);
+        await saveFirebaseUserWorkspace(
+          firebaseUser.uid,
+          firebaseUser.displayName || activeProfile.name,
+          activeProfile
+        );
+        hasUnsyncedFirebaseRef.current = false;
+      } catch (err) {
+        console.error('Firebase workspace save failed:', err);
+      } finally {
+        setIsSyncingAccount(false);
+      }
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [activeProfile, firebaseUser]);
+
+  useEffect(() => {
+    const handleFirebasePageHide = () => {
+      if (firebaseUser && activeProfile && hasUnsyncedFirebaseRef.current) {
+        void saveFirebaseUserWorkspace(
+          firebaseUser.uid,
+          firebaseUser.displayName || activeProfile.name,
+          activeProfile
+        );
+      }
+    };
+    window.addEventListener('pagehide', handleFirebasePageHide);
+    return () => window.removeEventListener('pagehide', handleFirebasePageHide);
+  }, [activeProfile, firebaseUser]);
 
   // Automatic Midnight / Day-Change Rollover + Scheduled/Synced Goal Hydration
   useEffect(() => {
@@ -1371,24 +1508,129 @@ export default function App() {
     return rotateAccountSyncKey(authToken);
   };
 
+  const uploadActiveProfileAsCloudAccount = async (
+    targetUsername: string
+  ): Promise<{
+    syncKey?: string;
+    pairCode?: { username: string; pairCode: string; expiresAt: number };
+  }> => {
+    const source = activeProfile;
+    const starterCards = source ? source.studyCards : [];
+    const starterGoals = source ? source.goals ?? [] : [];
+    const starterGamification = source
+      ? source.gamification ?? DEFAULT_GAMIFICATION_STATS
+      : DEFAULT_GAMIFICATION_STATS;
+    const starterDailyPlan = source ? source.activeDailyPlan : createDefaultDailyPlan();
+    const starterDailyHistory = source ? source.dailyHistory ?? [] : [];
+    const starterChecklistTables = source ? source.checklistTables ?? [] : [];
+    const starterDaySync = source
+      ? {
+          activeDayLog: source.activeDayLog ?? createDefaultDayLog(),
+          dayLogHistory: source.dayLogHistory ?? [],
+          customDateLogs: source.customDateLogs ?? [],
+          dateRangeLogs: source.dateRangeLogs ?? [],
+          cycleLogs: source.cycleLogs ?? {},
+          scheduledDailyPlans: source.scheduledDailyPlans ?? {},
+        }
+      : undefined;
+
+    const { token, syncKey, account } = await registerAccount(
+      targetUsername,
+      undefined,
+      starterCards,
+      starterGoals,
+      starterGamification,
+      starterDailyPlan,
+      starterDailyHistory,
+      starterChecklistTables,
+      starterDaySync
+    );
+    applySignedInAccount(
+      token,
+      account,
+      `Welcome back, ${account.username} — your phone's data is synced to the cloud.`
+    );
+    let pairCode: { username: string; pairCode: string; expiresAt: number } | undefined;
+    if (token) {
+      try {
+        pairCode = await requestDevicePairCode(token);
+      } catch {
+        // Pair code can still be requested manually
+      }
+    }
+    return { syncKey, pairCode };
+  };
+
   const handleRecoverLegacyDevice = async (
     username: string,
     accountId: string
-  ): Promise<{ syncKey?: string }> => {
-    const res = await recoverLegacyDeviceAccount(username, accountId);
-    applySignedInAccount(
-      res.token,
-      res.account,
-      `Welcome back, ${res.account.username} — your account is reconnected and synced.`
-    );
-    return { syncKey: res.syncKey };
+  ): Promise<{
+    syncKey?: string;
+    pairCode?: { username: string; pairCode: string; expiresAt: number };
+  }> => {
+    try {
+      const res = await recoverLegacyDeviceAccount(username, accountId);
+      applySignedInAccount(
+        res.token,
+        res.account,
+        `Welcome back, ${res.account.username} — your account is reconnected and synced.`
+      );
+      let pairCode: { username: string; pairCode: string; expiresAt: number } | undefined;
+      if (res.token) {
+        try {
+          pairCode = await requestDevicePairCode(res.token);
+        } catch {
+          // Pair code can still be requested manually
+        }
+      }
+      return { syncKey: res.syncKey, pairCode };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      // If Render restarted and wiped server disk, automatically re-upload this phone's local data
+      if (msg.toLowerCase().includes('no matching cloud account')) {
+        return uploadActiveProfileAsCloudAccount(activeProfile?.name || username);
+      }
+      throw err;
+    }
   };
 
-  const handleSyncLocalProfileNow = async (): Promise<{ syncKey?: string }> => {
-    if (!activeProfile || activeProfile.isCloudAccount) {
-      throw new Error('This profile is already synced to the cloud.');
+  const handleSyncLocalProfileNow = async (
+    overrideUsername?: string
+  ): Promise<{
+    syncKey?: string;
+    pairCode?: { username: string; pairCode: string; expiresAt: number };
+  }> => {
+    if (!activeProfile) {
+      throw new Error('No active profile found on this device.');
     }
-    return handleRegisterCloudAccount(activeProfile.name);
+    const targetName = (overrideUsername ?? activeProfile.name).trim();
+    if (targetName.length < 2) {
+      throw new Error('Please enter a name with at least 2 characters.');
+    }
+    return uploadActiveProfileAsCloudAccount(targetName);
+  };
+
+  const handleGoogleFirebaseSignIn = async () => {
+    await signInWithGoogleFirebase();
+    setCompanionCaption('Signed in with Google — synced with Firebase Firestore.');
+  };
+
+  const handleGoogleFirebaseSignOut = async () => {
+    if (firebaseUser && activeProfile) {
+      try {
+        await saveFirebaseUserWorkspace(
+          firebaseUser.uid,
+          firebaseUser.displayName || activeProfile.name,
+          activeProfile
+        );
+      } catch {
+        // Ignore flush errors on sign out
+      }
+    }
+    await signOutGoogleFirebase();
+    setFirebaseUser(null);
+    hasUnsyncedFirebaseRef.current = false;
+    setCompanionCaption('Signed out of Google Firebase sync.');
   };
 
   const handleSignOutCloudAccount = async () => {
@@ -1479,6 +1721,92 @@ export default function App() {
         studyCards: [...newOnes, ...profile.studyCards],
       };
     });
+  };
+
+  const handleImportFullProfileBackup = (rawPayload: unknown) => {
+    const candidate = Array.isArray(rawPayload)
+      ? (rawPayload.find(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            typeof (item as { name?: unknown }).name === 'string' &&
+            (item as { name: string }).name.trim() === 'عالية'
+        ) ?? rawPayload[0])
+      : rawPayload;
+
+    if (!candidate || typeof candidate !== 'object') {
+      throw new Error('Invalid backup data.');
+    }
+
+    const migrated = migrateProfile(candidate as UserProfile);
+
+    if (!activeProfile) {
+      const restored = createNewProfile(migrated.name || 'عالية');
+      const fullRestored: UserProfile = {
+        ...migrated,
+        id: restored.id,
+        createdAt: migrated.createdAt || restored.createdAt,
+        isCloudAccount: false,
+      };
+      setProfiles([fullRestored]);
+      setActiveProfileId(fullRestored.id);
+      setIsProfileModalOpen(false);
+      setCompanionCaption(`Restored "${fullRestored.name}" from backup.`);
+      return;
+    }
+
+    updateActiveProfile((profile) => {
+      const existingCardIds = new Set(profile.studyCards.map((c) => c.id));
+      const newCards = migrated.studyCards.filter((c) => !existingCardIds.has(c.id));
+      const existingGoalIds = new Set((profile.goals ?? []).map((g) => g.id));
+      const newGoals = (migrated.goals ?? []).filter((g) => !existingGoalIds.has(g.id));
+      const existingTableIds = new Set((profile.checklistTables ?? []).map((t) => t.id));
+      const newTables = (migrated.checklistTables ?? []).filter(
+        (t) => !existingTableIds.has(t.id)
+      );
+      const existingDayHistIds = new Set((profile.dayLogHistory ?? []).map((d) => d.id));
+      const newDayHist = (migrated.dayLogHistory ?? []).filter(
+        (d) => !existingDayHistIds.has(d.id)
+      );
+      const existingCustomIds = new Set((profile.customDateLogs ?? []).map((d) => d.id));
+      const newCustomLogs = (migrated.customDateLogs ?? []).filter(
+        (d) => !existingCustomIds.has(d.id)
+      );
+      const existingDateIds = new Set((profile.dateRangeLogs ?? []).map((d) => d.id));
+      const newDateLogs = (migrated.dateRangeLogs ?? []).filter(
+        (d) => !existingDateIds.has(d.id)
+      );
+
+      return {
+        ...profile,
+        name: migrated.name && migrated.name !== 'Guest' ? migrated.name : profile.name,
+        studyCards: [...newCards, ...profile.studyCards],
+        goals: [...newGoals, ...(profile.goals ?? [])],
+        checklistTables: [...newTables, ...(profile.checklistTables ?? [])],
+        activeDayLog:
+          (migrated.activeDayLog?.strokes?.length ?? 0) > 0 &&
+          (profile.activeDayLog?.strokes?.length ?? 0) === 0
+            ? migrated.activeDayLog
+            : profile.activeDayLog,
+        dayLogHistory: [...newDayHist, ...(profile.dayLogHistory ?? [])],
+        customDateLogs: [...newCustomLogs, ...(profile.customDateLogs ?? [])],
+        dateRangeLogs: [...newDateLogs, ...(profile.dateRangeLogs ?? [])],
+        cycleLogs: { ...(migrated.cycleLogs ?? {}), ...(profile.cycleLogs ?? {}) },
+        scheduledDailyPlans: {
+          ...(migrated.scheduledDailyPlans ?? {}),
+          ...(profile.scheduledDailyPlans ?? {}),
+        },
+        dailyHistory: [...(profile.dailyHistory ?? []), ...(migrated.dailyHistory ?? [])].slice(
+          0,
+          90
+        ),
+        gamification:
+          (migrated.gamification?.xp ?? 0) > (profile.gamification?.xp ?? 0)
+            ? migrated.gamification
+            : profile.gamification,
+      };
+    });
+    setCompanionCaption(`Restored data from backup into "${activeProfile.name}".`);
   };
 
   const handleCreateCard = (title: string, accent: StudySessionCard['accent']) => {
@@ -3427,10 +3755,15 @@ export default function App() {
         canDismiss={Boolean(activeProfile)}
         profiles={profiles}
         activeProfile={activeProfile}
-        isCloudSignedIn={Boolean(authToken && activeProfile?.isCloudAccount)}
+        isCloudSignedIn={Boolean((authToken && activeProfile?.isCloudAccount) || firebaseUser)}
         isSyncing={isSyncingAccount}
-        cloudNeedsReconnect={Boolean(activeProfile?.isCloudAccount && !authToken)}
+        cloudNeedsReconnect={Boolean(
+          activeProfile?.isCloudAccount && !authToken && !firebaseUser
+        )}
+        firebaseEmail={firebaseUser?.email ?? null}
         onClose={() => setIsProfileModalOpen(false)}
+        onGoogleFirebaseSignIn={handleGoogleFirebaseSignIn}
+        onGoogleFirebaseSignOut={handleGoogleFirebaseSignOut}
         onRegisterCloudAccount={handleRegisterCloudAccount}
         onLoginCloudAccount={handleLoginCloudAccount}
         onLoginWithSyncKey={handleLoginWithSyncKey}
@@ -3443,6 +3776,7 @@ export default function App() {
         onSelectLocalProfile={handleSelectProfile}
         onDeleteLocalProfile={handleDeleteProfile}
         onImportCardsBackup={handleImportCardsBackup}
+        onImportFullProfileBackup={handleImportFullProfileBackup}
       />
     </div>
   );
