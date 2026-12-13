@@ -3,6 +3,8 @@ import type {
   ChecklistColumn,
   ChecklistRow,
   ChecklistTableRecord,
+  ConnectedAppSettings,
+  ConnectedAppSource,
   CustomDateLogSheet,
   CycleDayLog,
   CycleFlowLevel,
@@ -14,6 +16,7 @@ import type {
   DayLogStroke,
   GamificationStats,
   GoalCadence,
+  GoalEffortLevel,
   GoalPhaseKind,
   GoalPlan,
   GoalScopePlan,
@@ -596,6 +599,20 @@ export function normalizeGoals(rawGoals: unknown): GoalPlan[] {
           }
         }
       }
+      const appSource: ConnectedAppSource =
+        g.appSource === 'quran_mushaf' ||
+        g.appSource === 'study_site' ||
+        g.appSource === 'arabic' ||
+        g.appSource === 'personal' ||
+        g.appSource === 'focuspair'
+          ? g.appSource
+          : 'focuspair';
+      const effortLevel: GoalEffortLevel | undefined =
+        g.effortLevel === 'light' ||
+        g.effortLevel === 'moderate' ||
+        g.effortLevel === 'high'
+          ? g.effortLevel
+          : undefined;
       return {
         id: String(g.id),
         title: typeof g.title === 'string' && g.title.trim() ? g.title : 'Untitled Goal',
@@ -621,6 +638,11 @@ export function normalizeGoals(rawGoals: unknown): GoalPlan[] {
         endMonth: typeof g.endMonth === 'string' ? g.endMonth : undefined,
         ...(phaseConfig ? { phaseConfig } : {}),
         accent: g.accent ?? 'sky',
+        appSource,
+        ...(effortLevel ? { effortLevel } : {}),
+        ...(typeof g.externalSummary === 'string' && g.externalSummary.trim()
+          ? { externalSummary: g.externalSummary.trim().slice(0, 1000) }
+          : {}),
         scopePlans,
         steps,
         trailingCarryovers: Array.isArray(g.trailingCarryovers) ? g.trailingCarryovers : [],
@@ -1231,7 +1253,51 @@ export function migrateProfile(raw: UserProfile): UserProfile {
     dailyHistory: rolled.dailyHistory,
     scheduledDailyPlans: hydrated.scheduledDailyPlans,
     gamification: normalizeGamification(raw.gamification),
+    connectedApps: normalizeConnectedApps(raw.connectedApps),
     isCloudAccount: Boolean(raw.isCloudAccount),
+  };
+}
+
+export function normalizeConnectedApps(raw: unknown): ConnectedAppSettings {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      collaboratorEmails: [],
+      allowedOrigins: [],
+      updatedAt: Date.now(),
+    };
+  }
+  const r = raw as Partial<ConnectedAppSettings>;
+  return {
+    ...(typeof r.sharedHubId === 'string' && r.sharedHubId.trim()
+      ? { sharedHubId: r.sharedHubId.trim() }
+      : {}),
+    collaboratorEmails: Array.isArray(r.collaboratorEmails)
+      ? Array.from(
+          new Set(
+            r.collaboratorEmails
+              .filter((e): e is string => typeof e === 'string')
+              .map((e) => e.trim().toLowerCase())
+              .filter((e) => e.includes('@') && e.length <= 160)
+          )
+        ).slice(0, 10)
+      : [],
+    allowedOrigins: Array.isArray(r.allowedOrigins)
+      ? Array.from(
+          new Set(
+            r.allowedOrigins
+              .filter((u): u is string => typeof u === 'string')
+              .map((u) => u.trim().replace(/\/+$/, ''))
+              .filter((u) => /^https?:\/\//i.test(u) && u.length <= 240)
+          )
+        ).slice(0, 12)
+      : [],
+    ...(typeof r.mushafAppUrl === 'string' && r.mushafAppUrl.trim()
+      ? { mushafAppUrl: r.mushafAppUrl.trim().slice(0, 240) }
+      : {}),
+    ...(typeof r.studySiteUrl === 'string' && r.studySiteUrl.trim()
+      ? { studySiteUrl: r.studySiteUrl.trim().slice(0, 240) }
+      : {}),
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now(),
   };
 }
 
@@ -1269,6 +1335,7 @@ export function saveProfiles(profiles: UserProfile[]): void {
       dailyHistory: p.dailyHistory ?? [],
       scheduledDailyPlans: p.scheduledDailyPlans ?? {},
       gamification: p.gamification ?? DEFAULT_GAMIFICATION_STATS,
+      ...(p.connectedApps ? { connectedApps: p.connectedApps } : {}),
     }));
     localStorage.setItem(PROFILES_KEY, JSON.stringify(serializable));
   } catch {
@@ -1339,6 +1406,7 @@ export interface ServerAccountResponse {
     dailyHistory?: DailyPlanRecord[];
     scheduledDailyPlans?: Record<string, DailyPlanRecord>;
     gamification?: GamificationStats;
+    connectedApps?: ConnectedAppSettings;
   };
 }
 
@@ -1349,6 +1417,7 @@ export interface DaySyncExtras {
   dateRangeLogs?: DateRangeLogSheet[];
   cycleLogs?: Record<string, CycleDayLog>;
   scheduledDailyPlans?: Record<string, DailyPlanRecord>;
+  connectedApps?: ConnectedAppSettings;
 }
 
 function normalizeServerAccount(rawAccount: ServerAccountResponse['account']): ServerAccountResponse['account'] {
@@ -1376,6 +1445,7 @@ function normalizeServerAccount(rawAccount: ServerAccountResponse['account']): S
     dailyHistory: rolled.dailyHistory,
     scheduledDailyPlans: hydrated.scheduledDailyPlans,
     gamification: normalizeGamification(rawAccount.gamification),
+    connectedApps: normalizeConnectedApps(rawAccount.connectedApps),
   };
 }
 
@@ -1422,6 +1492,7 @@ export async function registerAccount(
       ...(daySync?.scheduledDailyPlans
         ? { scheduledDailyPlans: daySync.scheduledDailyPlans }
         : {}),
+      ...(daySync?.connectedApps ? { connectedApps: daySync.connectedApps } : {}),
       activeDailyPlan,
       dailyHistory,
       gamification,
@@ -1674,6 +1745,9 @@ export async function syncAccountCards(
         ...(daySync?.scheduledDailyPlans !== undefined
           ? { scheduledDailyPlans: daySync.scheduledDailyPlans }
           : {}),
+        ...(daySync?.connectedApps !== undefined
+          ? { connectedApps: daySync.connectedApps }
+          : {}),
         ...(gamification !== undefined ? { gamification } : {}),
         ...(activeDailyPlan !== undefined ? { activeDailyPlan } : {}),
         ...(dailyHistory !== undefined ? { dailyHistory } : {}),
@@ -1848,3 +1922,248 @@ export function computeProductivityStats(
     dailySeries,
   };
 }
+
+export function mergeSyncedGoals(
+  localGoals: GoalPlan[],
+  incomingGoals: GoalPlan[]
+): { merged: GoalPlan[]; changed: boolean } {
+  const normalizedIncoming = normalizeGoals(incomingGoals);
+  const byId = new Map<string, GoalPlan>();
+  for (const g of localGoals) {
+    byId.set(g.id, g);
+  }
+  let changed = false;
+
+  for (const remote of normalizedIncoming) {
+    const existing = byId.get(remote.id);
+    if (!existing) {
+      byId.set(remote.id, remote);
+      changed = true;
+    } else if ((remote.updatedAt ?? 0) > (existing.updatedAt ?? 0)) {
+      byId.set(remote.id, remote);
+      changed = true;
+    }
+  }
+
+  if (!changed) {
+    return { merged: localGoals, changed: false };
+  }
+
+  const merged = Array.from(byId.values()).sort(
+    (a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0)
+  );
+  return { merged, changed: true };
+}
+
+export interface BridgeKeyMetadata {
+  keyId: string;
+  label: string;
+  allowedOrigins: string[];
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+function buildBridgeOwnerHeaders(
+  token: string | null,
+  firebaseIdToken?: string | null
+): Record<string, string> {
+  return {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'FocusPair',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(firebaseIdToken ? { 'X-Firebase-Id-Token': firebaseIdToken } : {}),
+  };
+}
+
+export async function fetchBridgeKeys(
+  token: string | null,
+  firebaseIdToken?: string | null
+): Promise<BridgeKeyMetadata[]> {
+  const res = await fetch('/api/bridge/keys', {
+    credentials: 'include',
+    headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as { keys?: BridgeKeyMetadata[] };
+  return Array.isArray(data.keys) ? data.keys : [];
+}
+
+export async function createBridgeKey(
+  token: string | null,
+  firebaseIdToken: string | null,
+  options: {
+    label: string;
+    allowedOrigins: string[];
+    goals: GoalPlan[];
+    activeDailyPlan?: DailyPlanRecord;
+  }
+): Promise<{ bridgeKey: string; meta: BridgeKeyMetadata }> {
+  const res = await fetch('/api/bridge/keys', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+    body: JSON.stringify(options),
+  });
+  const data = (await res.json()) as {
+    bridgeKey?: string;
+    meta?: BridgeKeyMetadata;
+    error?: string;
+  };
+  if (!res.ok || !data.bridgeKey || !data.meta) {
+    throw new Error(data.error || 'Could not generate Connected App Bridge Key.');
+  }
+  return { bridgeKey: data.bridgeKey, meta: data.meta };
+}
+
+export async function updateBridgeKeyOrigins(
+  token: string | null,
+  firebaseIdToken: string | null,
+  keyId: string,
+  allowedOrigins: string[]
+): Promise<BridgeKeyMetadata | null> {
+  const res = await fetch(`/api/bridge/keys/${encodeURIComponent(keyId)}`, {
+    method: 'PATCH',
+    credentials: 'include',
+    headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+    body: JSON.stringify({ allowedOrigins }),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { meta?: BridgeKeyMetadata };
+  return data.meta ?? null;
+}
+
+export async function deleteBridgeKey(
+  token: string | null,
+  firebaseIdToken: string | null,
+  keyId: string
+): Promise<boolean> {
+  const res = await fetch(`/api/bridge/keys/${encodeURIComponent(keyId)}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+  });
+  return res.ok;
+}
+
+export async function pushBridgeSnapshot(
+  token: string | null,
+  firebaseIdToken: string | null,
+  goals: GoalPlan[],
+  activeDailyPlan?: DailyPlanRecord
+): Promise<{ ok: boolean; remoteGoals?: GoalPlan[] }> {
+  try {
+    const res = await fetch('/api/bridge/snapshot', {
+      method: 'PUT',
+      credentials: 'include',
+      headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+      body: JSON.stringify({ goals, activeDailyPlan }),
+    });
+    if (!res.ok) return { ok: false };
+    const data = (await res.json()) as { goals?: GoalPlan[] };
+    return {
+      ok: true,
+      remoteGoals: Array.isArray(data.goals) ? normalizeGoals(data.goals) : undefined,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function pullBridgeSnapshotGoals(
+  token: string | null,
+  firebaseIdToken: string | null
+): Promise<GoalPlan[] | null> {
+  try {
+    const res = await fetch('/api/bridge/snapshot', {
+      credentials: 'include',
+      headers: buildBridgeOwnerHeaders(token, firebaseIdToken),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { goals?: GoalPlan[] };
+    return Array.isArray(data.goals) ? normalizeGoals(data.goals) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeBridgeLiveStream(
+  getTokens: () => Promise<{ authToken: string | null; firebaseIdToken: string | null }>,
+  onGoalsReceived: (goals: GoalPlan[]) => void
+): () => void {
+  let stopped = false;
+  let controller: AbortController | null = null;
+  let reconnectTimer: number | null = null;
+  let attempt = 0;
+
+  const connect = async () => {
+    if (stopped) return;
+    const { authToken, firebaseIdToken } = await getTokens();
+    if (stopped || (!authToken && !firebaseIdToken)) return;
+
+    controller = new AbortController();
+    try {
+      const res = await fetch('/api/bridge/stream', {
+        credentials: 'include',
+        headers: buildBridgeOwnerHeaders(authToken, firebaseIdToken),
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`Stream unavailable (${res.status})`);
+      }
+
+      attempt = 0;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!stopped) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let splitIdx = buffer.indexOf('\n\n');
+        while (splitIdx !== -1) {
+          const chunk = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+          splitIdx = buffer.indexOf('\n\n');
+
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const jsonText = line.slice(5).trim();
+            if (!jsonText) continue;
+            try {
+              const parsed = JSON.parse(jsonText) as { goals?: GoalPlan[] };
+              if (Array.isArray(parsed.goals) && parsed.goals.length > 0) {
+                onGoalsReceived(normalizeGoals(parsed.goals));
+              }
+            } catch {
+              // Ignore malformed SSE frame
+            }
+          }
+        }
+      }
+    } catch {
+      // Reconnect below unless stopped
+    }
+
+    if (!stopped) {
+      const delayMs = Math.min(30000, 1500 * Math.pow(2, Math.min(attempt, 4)));
+      attempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        void connect();
+      }, delayMs);
+    }
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+    }
+    controller?.abort();
+  };
+}
+
+

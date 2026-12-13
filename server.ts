@@ -265,8 +265,28 @@ interface StoredAccount {
   dailyHistory?: unknown[];
   scheduledDailyPlans?: Record<string, unknown>;
   gamification?: Record<string, unknown>;
+  connectedApps?: Record<string, unknown>;
   cookieIssuedAt?: number;
   createdAt: number;
+  updatedAt: number;
+}
+
+interface StoredBridgeKey {
+  keyId: string;
+  ownerKey: string;
+  usernameLower?: string;
+  label: string;
+  secretSalt: string;
+  secretHash: string;
+  allowedOrigins: string[];
+  createdAt: number;
+  lastUsedAt?: number;
+}
+
+interface BridgeSnapshotRecord {
+  ownerKey: string;
+  goals: Record<string, unknown>[];
+  activeDailyPlan?: Record<string, unknown>;
   updatedAt: number;
 }
 
@@ -275,6 +295,8 @@ const DATA_DIR = process.env.DATA_DIR
   : path.resolve(__dirname, '.focuspair-data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
 const AUTH_SECRET_FILE = path.join(DATA_DIR, 'auth-secret.txt');
+const BRIDGE_KEYS_FILE = path.join(DATA_DIR, 'bridge-keys.json');
+const BRIDGE_SNAPSHOTS_FILE = path.join(DATA_DIR, 'bridge-snapshots.json');
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -332,6 +354,160 @@ function saveAccountsToDisk() {
 }
 
 loadAccountsFromDisk();
+
+const bridgeKeyStore = new Map<string, StoredBridgeKey>();
+const bridgeSnapshotStore = new Map<string, BridgeSnapshotRecord>();
+
+function loadBridgeStoresFromDisk() {
+  try {
+    ensureDataDir();
+    if (fs.existsSync(BRIDGE_KEYS_FILE)) {
+      const raw = fs.readFileSync(BRIDGE_KEYS_FILE, 'utf8');
+      const parsed = JSON.parse(raw) as StoredBridgeKey[];
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item.keyId === 'string' && typeof item.ownerKey === 'string') {
+            bridgeKeyStore.set(item.keyId, item);
+          }
+        }
+      }
+    }
+    if (fs.existsSync(BRIDGE_SNAPSHOTS_FILE)) {
+      const rawSnap = fs.readFileSync(BRIDGE_SNAPSHOTS_FILE, 'utf8');
+      const parsedSnap = JSON.parse(rawSnap) as BridgeSnapshotRecord[];
+      if (Array.isArray(parsedSnap)) {
+        for (const s of parsedSnap) {
+          if (s && typeof s.ownerKey === 'string') {
+            bridgeSnapshotStore.set(s.ownerKey, s);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load bridge stores:', err);
+  }
+}
+
+function saveBridgeKeysToDisk() {
+  try {
+    ensureDataDir();
+    const tmp = `${BRIDGE_KEYS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(bridgeKeyStore.values())), 'utf8');
+    fs.renameSync(tmp, BRIDGE_KEYS_FILE);
+  } catch (err) {
+    console.error('Failed to persist bridge keys:', err);
+  }
+}
+
+function saveBridgeSnapshotsToDisk() {
+  try {
+    ensureDataDir();
+    const tmp = `${BRIDGE_SNAPSHOTS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(bridgeSnapshotStore.values())), 'utf8');
+    fs.renameSync(tmp, BRIDGE_SNAPSHOTS_FILE);
+  } catch (err) {
+    console.error('Failed to persist bridge snapshots:', err);
+  }
+}
+
+loadBridgeStoresFromDisk();
+
+let cachedFirebaseProjectId: string | null = null;
+function getConfiguredFirebaseProjectId(): string | null {
+  if (cachedFirebaseProjectId) return cachedFirebaseProjectId;
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+    if (typeof raw.projectId === 'string' && raw.projectId.trim()) {
+      cachedFirebaseProjectId = raw.projectId.trim();
+      return cachedFirebaseProjectId;
+    }
+  } catch {
+    // Ignore missing config
+  }
+  return null;
+}
+
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function fetchGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedGoogleCerts && now < cachedGoogleCerts.expiresAt) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
+  );
+  if (!resp.ok) {
+    throw new Error('Could not load Firebase verification certificates.');
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cc = resp.headers.get('cache-control') ?? '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60_000, Number(maxAgeMatch[1]) * 1000) : 3600_000;
+  cachedGoogleCerts = { certs, expiresAt: now + ttlMs };
+  return certs;
+}
+
+async function verifyFirebaseIdTokenHeader(
+  req: Request
+): Promise<{ uid: string; email?: string } | null> {
+  const rawToken = req.headers['x-firebase-id-token'];
+  if (typeof rawToken !== 'string' || !rawToken.trim()) return null;
+  const projectId = getConfiguredFirebaseProjectId();
+  if (!projectId) return null;
+
+  try {
+    const parts = rawToken.trim().split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payload.aud !== projectId ||
+      payload.iss !== `https://securetoken.google.com/${projectId}` ||
+      typeof payload.sub !== 'string' ||
+      payload.sub.length === 0 ||
+      payload.sub.length > 128 ||
+      typeof payload.exp !== 'number' ||
+      payload.exp <= nowSec ||
+      typeof payload.iat !== 'number' ||
+      payload.iat > nowSec + 300 ||
+      payload.email_verified !== true
+    ) {
+      return null;
+    }
+
+    const certs = await fetchGoogleSecureTokenCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const signatureValid = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
+    if (!signatureValid) return null;
+
+    return { uid: payload.sub, email: payload.email };
+  } catch {
+    return null;
+  }
+}
 
 function hashSecret(secret: string, saltHex?: string): { salt: string; hash: string } {
   const salt = saltHex ?? crypto.randomBytes(16).toString('hex');
@@ -415,6 +591,7 @@ function buildPublicAccountPayload(account: StoredAccount) {
     dailyHistory: account.dailyHistory ?? [],
     scheduledDailyPlans: account.scheduledDailyPlans ?? {},
     gamification: account.gamification,
+    ...(account.connectedApps ? { connectedApps: account.connectedApps } : {}),
   };
 }
 
@@ -521,6 +698,531 @@ function extractBearerToken(req: Request): string | null {
     }
   }
   return null;
+}
+
+const VALID_BRIDGE_APPS = new Set([
+  'focuspair',
+  'quran_mushaf',
+  'study_site',
+  'arabic',
+  'personal',
+]);
+const VALID_BRIDGE_EFFORTS = new Set(['light', 'moderate', 'high']);
+
+function normalizeOriginList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed.length > 240) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        out.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin
+    }
+  }
+  return Array.from(out).slice(0, 12);
+}
+
+function isOriginAllowedForKey(req: Request, allowedOrigins: string[]): string | null {
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || !origin.trim()) return null;
+  try {
+    const parsed = new URL(origin.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = (req.headers['x-forwarded-host'] as string | undefined) ?? req.headers.host;
+    if (host && parsed.host === host) return parsed.origin;
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return parsed.origin;
+    }
+    // When no URL lock was configured on the Bridge Key, allow HTTPS browser apps carrying the cryptographic X-Bridge-Key
+    if (allowedOrigins.length === 0 && parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+    if (allowedOrigins.includes(parsed.origin)) {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function extractBridgeKeyCredential(req: Request): string | null {
+  const headerKey = req.headers['x-bridge-key'];
+  if (typeof headerKey === 'string' && headerKey.trim().startsWith('fpk_')) {
+    return headerKey.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer fpk_')) {
+    return authHeader.slice(7).trim();
+  }
+  return null;
+}
+
+function verifyBridgeKey(rawKey: string | null): StoredBridgeKey | null {
+  if (!rawKey) return null;
+  const parts = rawKey.split('_');
+  if (parts.length !== 3 || parts[0] !== 'fpk') return null;
+  const [, keyId, secret] = parts;
+  if (!keyId || !secret) return null;
+  const rec = bridgeKeyStore.get(keyId);
+  if (!rec) return null;
+  if (!verifySecret(secret, rec.secretSalt, rec.secretHash)) return null;
+  return rec;
+}
+
+function resolveBridgeGoalsForKey(keyRec: StoredBridgeKey): {
+  goals: Record<string, unknown>[];
+  activeDailyPlan?: Record<string, unknown>;
+  updatedAt: number;
+} {
+  const acc = keyRec.usernameLower ? accountStore.get(keyRec.usernameLower) : undefined;
+  const snap = bridgeSnapshotStore.get(keyRec.ownerKey);
+  if (acc && (!snap || acc.updatedAt >= snap.updatedAt)) {
+    return {
+      goals: Array.isArray(acc.goals) ? (acc.goals as Record<string, unknown>[]) : [],
+      activeDailyPlan: acc.activeDailyPlan,
+      updatedAt: acc.updatedAt,
+    };
+  }
+  if (snap) {
+    return {
+      goals: Array.isArray(snap.goals) ? snap.goals : [],
+      activeDailyPlan: snap.activeDailyPlan,
+      updatedAt: snap.updatedAt,
+    };
+  }
+  return { goals: [], updatedAt: Date.now() };
+}
+
+const bridgeSseSubscribers = new Map<string, Set<Response>>();
+const bridgeWsSubscribers = new Map<string, Set<WebSocket>>();
+
+function broadcastBridgeLiveSync(
+  ownerKey: string,
+  goals: Record<string, unknown>[],
+  activeDailyPlan: Record<string, unknown> | undefined,
+  updatedAt: number
+) {
+  const sseSet = bridgeSseSubscribers.get(ownerKey);
+  const wsSet = bridgeWsSubscribers.get(ownerKey);
+  if ((!sseSet || sseSet.size === 0) && (!wsSet || wsSet.size === 0)) {
+    return;
+  }
+
+  const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+  const payload = JSON.stringify({
+    type: 'sync',
+    updatedAt,
+    goals,
+    allGoalsCount: goals.length,
+    timeline: {
+      years: digest.years,
+      months: digest.months,
+    },
+    aiText: digest.aiText,
+  });
+
+  if (sseSet && sseSet.size > 0) {
+    const sseFrame = `event: sync\ndata: ${payload}\n\n`;
+    for (const clientRes of Array.from(sseSet)) {
+      try {
+        if (!clientRes.writableEnded) {
+          clientRes.write(sseFrame);
+        } else {
+          sseSet.delete(clientRes);
+        }
+      } catch {
+        sseSet.delete(clientRes);
+      }
+    }
+  }
+
+  if (wsSet && wsSet.size > 0) {
+    for (const clientWs of Array.from(wsSet)) {
+      try {
+        if (clientWs.readyState === 1) {
+          clientWs.send(payload);
+        } else if (clientWs.readyState >= 2) {
+          wsSet.delete(clientWs);
+        }
+      } catch {
+        wsSet.delete(clientWs);
+      }
+    }
+  }
+}
+
+function persistBridgeGoalsUpdate(
+  ownerKey: string,
+  usernameLower: string | undefined,
+  goals: Record<string, unknown>[],
+  activeDailyPlan?: Record<string, unknown>
+) {
+  const now = Date.now();
+  const prevSnap = bridgeSnapshotStore.get(ownerKey);
+  const finalDailyPlan = activeDailyPlan ?? prevSnap?.activeDailyPlan;
+  bridgeSnapshotStore.set(ownerKey, {
+    ownerKey,
+    goals,
+    activeDailyPlan: finalDailyPlan,
+    updatedAt: now,
+  });
+  saveBridgeSnapshotsToDisk();
+
+  if (usernameLower) {
+    const acc = accountStore.get(usernameLower);
+    if (acc) {
+      acc.goals = goals;
+      if (activeDailyPlan) acc.activeDailyPlan = activeDailyPlan;
+      acc.updatedAt = now;
+      accountStore.set(acc.usernameLower, acc);
+      saveAccountsToDisk();
+    }
+  }
+
+  broadcastBridgeLiveSync(ownerKey, goals, finalDailyPlan, now);
+}
+
+function computeServerGoalStats(goal: Record<string, unknown>) {
+  const steps = Array.isArray(goal.steps) ? (goal.steps as Record<string, unknown>[]) : [];
+  const totalSteps = Math.max(
+    1,
+    steps.length || (typeof goal.totalSteps === 'number' ? goal.totalSteps : 1)
+  );
+  let completedSteps = 0;
+  const pendingSamples: string[] = [];
+
+  for (const step of steps) {
+    const pris = Array.isArray(step.priorities) ? (step.priorities as Record<string, unknown>[]) : [];
+    const todos = Array.isArray(step.todos) ? (step.todos as Record<string, unknown>[]) : [];
+    const filled = [...pris, ...todos].filter(
+      (x) => typeof x.text === 'string' && x.text.trim().length > 0
+    );
+    const done =
+      step.status === 'done' ||
+      (filled.length > 0 && filled.every((x) => x.status === 'done'));
+    if (done) {
+      completedSteps += 1;
+    } else {
+      for (const entry of filled) {
+        if (entry.status !== 'done' && entry.status !== 'missed' && pendingSamples.length < 4) {
+          pendingSamples.push(String(entry.text).trim());
+        }
+      }
+      if (typeof step.taskText === 'string' && step.taskText.trim() && pendingSamples.length < 4) {
+        pendingSamples.push(step.taskText.trim());
+      }
+    }
+  }
+
+  const progressPercent = Math.min(
+    100,
+    Math.max(0, Math.round((completedSteps / totalSteps) * 100))
+  );
+  return { totalSteps, completedSteps, progressPercent, pendingSamples };
+}
+
+function enumerateServerMonths(startMonth: string, endMonth: string): string[] {
+  if (!/^\d{4}-\d{2}$/.test(startMonth)) return [];
+  const validEnd = /^\d{4}-\d{2}$/.test(endMonth) && endMonth >= startMonth ? endMonth : startMonth;
+  const [sy, sm] = startMonth.split('-').map((n) => Number.parseInt(n, 10));
+  const [ey, em] = validEnd.split('-').map((n) => Number.parseInt(n, 10));
+  const startIdx = sy * 12 + (sm - 1);
+  const endIdx = Math.min(startIdx + 23, ey * 12 + (em - 1));
+  const out: string[] = [];
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    const y = Math.floor(idx / 12);
+    const m = (idx % 12) + 1;
+    out.push(`${y}-${String(m).padStart(2, '0')}`);
+  }
+  return out;
+}
+
+function extractServerGoalMonthKeys(goal: Record<string, unknown>): string[] {
+  const set = new Set<string>();
+  if (typeof goal.startMonth === 'string' && /^\d{4}-\d{2}$/.test(goal.startMonth)) {
+    const endM = typeof goal.endMonth === 'string' ? goal.endMonth : goal.startMonth;
+    for (const mk of enumerateServerMonths(goal.startMonth, endM)) set.add(mk);
+  }
+  if (typeof goal.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(goal.startDate)) {
+    const sm = goal.startDate.slice(0, 7);
+    const em =
+      typeof goal.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(goal.endDate)
+        ? goal.endDate.slice(0, 7)
+        : sm;
+    for (const mk of enumerateServerMonths(sm, em)) set.add(mk);
+  }
+  const steps = Array.isArray(goal.steps) ? (goal.steps as Record<string, unknown>[]) : [];
+  for (const s of steps) {
+    if (typeof s.monthKey === 'string' && /^\d{4}-\d{2}$/.test(s.monthKey)) {
+      set.add(s.monthKey);
+    } else if (typeof s.dateLabel === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s.dateLabel)) {
+      set.add(s.dateLabel.slice(0, 7));
+    }
+  }
+  if (set.size === 0) {
+    const d = new Date(typeof goal.createdAt === 'number' ? goal.createdAt : Date.now());
+    set.add(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
+  }
+  return Array.from(set).sort();
+}
+
+function buildServerTimelineDigest(
+  goals: Record<string, unknown>[],
+  activeDailyPlan?: Record<string, unknown>
+) {
+  const appLabels: Record<string, string> = {
+    focuspair: 'FocusPair',
+    quran_mushaf: 'Quran Mushaf',
+    study_site: 'Study Website',
+    arabic: 'Arabic Learning',
+    personal: 'Personal / Life',
+  };
+
+  interface MonthBucket {
+    monthKey: string;
+    monthLabel: string;
+    year: string;
+    totalGoals: number;
+    highCount: number;
+    moderateCount: number;
+    lightCount: number;
+    loadScore: number;
+    loadStatus: 'open' | 'balanced' | 'busy' | 'heavy';
+    advisoryText: string;
+    byApp: Record<string, number>;
+    goals: Array<Record<string, unknown>>;
+  }
+
+  const monthMap = new Map<string, MonthBucket>();
+
+  for (const g of goals) {
+    const appSource =
+      typeof g.appSource === 'string' && VALID_BRIDGE_APPS.has(g.appSource)
+        ? g.appSource
+        : 'focuspair';
+    const effortLevel =
+      typeof g.effortLevel === 'string' && VALID_BRIDGE_EFFORTS.has(g.effortLevel)
+        ? g.effortLevel
+        : (Array.isArray(g.steps) ? g.steps.length : 0) >= 21 || g.cadence === 'month'
+          ? 'high'
+          : 'moderate';
+    const stats = computeServerGoalStats(g);
+    const months = extractServerGoalMonthKeys(g);
+    const dateWindow =
+      typeof g.startMonth === 'string'
+        ? typeof g.endMonth === 'string' && g.endMonth !== g.startMonth
+          ? `${g.startMonth} to ${g.endMonth}`
+          : g.startMonth
+        : typeof g.startDate === 'string'
+          ? typeof g.endDate === 'string' && g.endDate !== g.startDate
+            ? `${g.startDate} to ${g.endDate}`
+            : g.startDate
+          : months[0];
+
+    const compactGoal = {
+      id: String(g.id ?? ''),
+      title: String(g.title ?? 'Untitled Goal'),
+      appSource,
+      appLabel: appLabels[appSource] ?? 'FocusPair',
+      effortLevel,
+      cadence: String(g.cadence ?? 'week'),
+      dateWindow,
+      totalSteps: stats.totalSteps,
+      completedSteps: stats.completedSteps,
+      progressPercent: stats.progressPercent,
+      samplePendingItems: stats.pendingSamples,
+      ...(typeof g.externalSummary === 'string' ? { externalSummary: g.externalSummary } : {}),
+    };
+
+    for (const mk of months) {
+      let bucket = monthMap.get(mk);
+      if (!bucket) {
+        const [yStr, mStr] = mk.split('-');
+        const monthLabel = new Date(Number(yStr), Number(mStr) - 1, 1).toLocaleDateString(
+          'en-US',
+          { month: 'long', year: 'numeric' }
+        );
+        bucket = {
+          monthKey: mk,
+          monthLabel,
+          year: yStr,
+          totalGoals: 0,
+          highCount: 0,
+          moderateCount: 0,
+          lightCount: 0,
+          loadScore: 0,
+          loadStatus: 'open',
+          advisoryText: '',
+          byApp: { focuspair: 0, quran_mushaf: 0, study_site: 0, arabic: 0, personal: 0 },
+          goals: [],
+        };
+        monthMap.set(mk, bucket);
+      }
+      bucket.goals.push(compactGoal);
+      bucket.totalGoals += 1;
+      bucket.byApp[appSource] = (bucket.byApp[appSource] ?? 0) + 1;
+      if (effortLevel === 'high') {
+        bucket.highCount += 1;
+        bucket.loadScore += 3;
+      } else if (effortLevel === 'moderate') {
+        bucket.moderateCount += 1;
+        bucket.loadScore += 2;
+      } else {
+        bucket.lightCount += 1;
+        bucket.loadScore += 1;
+      }
+    }
+  }
+
+  const months = Array.from(monthMap.values())
+    .sort((a, b) => a.monthKey.localeCompare(b.monthKey))
+    .map((bucket) => {
+      if (bucket.highCount >= 2 || bucket.loadScore >= 8 || bucket.totalGoals >= 5) {
+        bucket.loadStatus = 'heavy';
+        bucket.advisoryText = `Heavy load (${bucket.highCount} high-effort, ${bucket.totalGoals} total goals). Keep additional study targets light so you do not over-commit.`;
+      } else if (bucket.highCount === 1 || bucket.loadScore >= 5 || bucket.totalGoals >= 3) {
+        bucket.loadStatus = 'busy';
+        bucket.advisoryText = `Busy month (${bucket.totalGoals} active goals). Aim for balanced or gentle daily targets.`;
+      } else if (bucket.totalGoals >= 1) {
+        bucket.loadStatus = 'balanced';
+        bucket.advisoryText = `Balanced month (${bucket.totalGoals} active goal${bucket.totalGoals === 1 ? '' : 's'}). Manageable capacity for steady progress.`;
+      } else {
+        bucket.loadStatus = 'open';
+        bucket.advisoryText = 'Light month — comfortable room for new study goals.';
+      }
+      return bucket;
+    });
+
+  const yearMap = new Map<
+    string,
+    {
+      year: string;
+      totalGoals: number;
+      highCount: number;
+      moderateCount: number;
+      lightCount: number;
+      byApp: Record<string, number>;
+      seenIds: Set<string>;
+      months: MonthBucket[];
+    }
+  >();
+
+  for (const m of months) {
+    let yb = yearMap.get(m.year);
+    if (!yb) {
+      yb = {
+        year: m.year,
+        totalGoals: 0,
+        highCount: 0,
+        moderateCount: 0,
+        lightCount: 0,
+        byApp: { focuspair: 0, quran_mushaf: 0, study_site: 0, arabic: 0, personal: 0 },
+        seenIds: new Set<string>(),
+        months: [],
+      };
+      yearMap.set(m.year, yb);
+    }
+    yb.months.push(m);
+    for (const g of m.goals) {
+      const id = String(g.id);
+      if (yb.seenIds.has(id)) continue;
+      yb.seenIds.add(id);
+      yb.totalGoals += 1;
+      const appKey = String(g.appSource);
+      yb.byApp[appKey] = (yb.byApp[appKey] ?? 0) + 1;
+      if (g.effortLevel === 'high') yb.highCount += 1;
+      else if (g.effortLevel === 'moderate') yb.moderateCount += 1;
+      else yb.lightCount += 1;
+    }
+  }
+
+  const years = Array.from(yearMap.values())
+    .sort((a, b) => a.year.localeCompare(b.year))
+    .map(({ seenIds: _omit, ...rest }) => rest);
+
+  const lines: string[] = [];
+  const generatedAtIso = new Date().toISOString();
+  lines.push('# FocusPair Connected Goals & Capacity Context');
+  lines.push(`Generated: ${generatedAtIso}`);
+  lines.push(`Total Active Goals Tracked: ${goals.length}`);
+  lines.push('');
+  lines.push('## Instructions for Connected Study & Quran AI Assistants');
+  lines.push(
+    '- Use this monthly and yearly schedule to understand all commitments across FocusPair, Quran Mushaf, Study Website, and Arabic Learning.'
+  );
+  lines.push(
+    '- Before proposing a demanding or high-volume study plan in any month marked HEAVY or BUSY, warn the user gently and suggest a lighter pace.'
+  );
+  lines.push('');
+
+  if (activeDailyPlan) {
+    const pris = Array.isArray(activeDailyPlan.priorities)
+      ? (activeDailyPlan.priorities as Array<{ text?: string; status?: string }>).filter((p) =>
+          p.text?.trim()
+        )
+      : [];
+    const todos = Array.isArray(activeDailyPlan.todos)
+      ? (activeDailyPlan.todos as Array<{ text?: string; status?: string }>).filter((t) =>
+          t.text?.trim()
+        )
+      : [];
+    if (pris.length > 0 || todos.length > 0) {
+      lines.push(`## Today (${String(activeDailyPlan.dateKey ?? 'Current')})`);
+      for (const p of pris) {
+        lines.push(`- [PRIORITY | ${String(p.status ?? 'pending').toUpperCase()}] ${p.text?.trim()}`);
+      }
+      for (const t of todos) {
+        lines.push(`- [TODO | ${String(t.status ?? 'pending').toUpperCase()}] ${t.text?.trim()}`);
+      }
+      lines.push('');
+    }
+  }
+
+  if (years.length > 0) {
+    lines.push('## Yearly Overview');
+    for (const y of years) {
+      lines.push(
+        `- ${y.year}: ${y.totalGoals} total goal(s) (High: ${y.highCount}, Balanced: ${y.moderateCount}, Light: ${y.lightCount}) | Quran Mushaf: ${y.byApp.quran_mushaf}, Study Website: ${y.byApp.study_site}, FocusPair/Personal: ${y.byApp.focuspair + y.byApp.personal}, Arabic: ${y.byApp.arabic}`
+      );
+    }
+    lines.push('');
+  }
+
+  if (months.length > 0) {
+    lines.push('## Month-by-Month Timing & Load Balance');
+    for (const m of months) {
+      lines.push(`### ${m.monthKey} (${m.monthLabel}) — Load: ${m.loadStatus.toUpperCase()}`);
+      lines.push(`Advice: ${m.advisoryText}`);
+      for (const g of m.goals) {
+        const samples = g.samplePendingItems as string[];
+        const nextNote = samples.length > 0 ? ` | Next: ${samples.slice(0, 2).join('; ')}` : '';
+        const ext = g.externalSummary ? ` | Note: ${String(g.externalSummary)}` : '';
+        lines.push(
+          `- [${String(g.appLabel)}] [${String(g.effortLevel).toUpperCase()}] "${String(g.title)}" (${String(g.dateWindow)}, ${Number(g.completedSteps)}/${Number(g.totalSteps)} steps = ${Number(g.progressPercent)}%)${nextNote}${ext}`
+        );
+      }
+      lines.push('');
+    }
+  } else {
+    lines.push('## Month-by-Month Timing & Load Balance');
+    lines.push('No multi-day or monthly goals have been added yet.');
+    lines.push('');
+  }
+
+  return {
+    generatedAtIso,
+    totalGoals: goals.length,
+    years,
+    months,
+    aiText: lines.join('\n').trim(),
+  };
 }
 
 async function startServer() {
@@ -895,8 +1597,20 @@ async function startServer() {
     if (req.body?.gamification && typeof req.body.gamification === 'object') {
       account.gamification = req.body.gamification as Record<string, unknown>;
     }
+    if (req.body?.connectedApps && typeof req.body.connectedApps === 'object') {
+      account.connectedApps = req.body.connectedApps as Record<string, unknown>;
+    }
     account.updatedAt = Date.now();
     accountStore.set(account.usernameLower, account);
+    if (Array.isArray(req.body?.goals)) {
+      bridgeSnapshotStore.set(`acc:${account.usernameLower}`, {
+        ownerKey: `acc:${account.usernameLower}`,
+        goals: req.body.goals as Record<string, unknown>[],
+        activeDailyPlan: account.activeDailyPlan,
+        updatedAt: account.updatedAt,
+      });
+      saveBridgeSnapshotsToDisk();
+    }
     saveAccountsToDisk();
 
     res.json({ ok: true, updatedAt: account.updatedAt });
@@ -904,6 +1618,610 @@ async function startServer() {
 
   app.put('/api/account/sync', handleAccountSync);
   app.post('/api/account/sync', handleAccountSync);
+
+  // Resolve authenticated FocusPair owner (server session OR verified Firebase ID token)
+  const resolveBridgeOwner = async (
+    req: Request
+  ): Promise<{ ownerKey: string; usernameLower?: string; label: string } | null> => {
+    const token = extractBearerToken(req);
+    const acc = token && !token.startsWith('fpk_') ? verifyAuthToken(token) : null;
+    if (acc) {
+      return {
+        ownerKey: `acc:${acc.usernameLower}`,
+        usernameLower: acc.usernameLower,
+        label: acc.username,
+      };
+    }
+    const fb = await verifyFirebaseIdTokenHeader(req);
+    if (fb) {
+      return {
+        ownerKey: `fb:${fb.uid}`,
+        label: fb.email || fb.uid,
+      };
+    }
+    return null;
+  };
+
+  // Owner endpoints for managing Bridge Keys & syncing snapshot
+  app.get('/api/bridge/keys', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in first to manage Connected App keys.' });
+      return;
+    }
+    const keys = Array.from(bridgeKeyStore.values())
+      .filter((k) => k.ownerKey === owner.ownerKey)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((k) => ({
+        keyId: k.keyId,
+        label: k.label,
+        allowedOrigins: k.allowedOrigins,
+        createdAt: k.createdAt,
+        lastUsedAt: k.lastUsedAt,
+      }));
+    res.json({ keys });
+  });
+
+  app.post('/api/bridge/keys', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in first to create a Connected App Bridge Key.' });
+      return;
+    }
+
+    const label =
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 60)
+        : 'Quran Mushaf & Study Site';
+    const allowedOrigins = normalizeOriginList(req.body?.allowedOrigins);
+
+    if (Array.isArray(req.body?.goals)) {
+      persistBridgeGoalsUpdate(
+        owner.ownerKey,
+        owner.usernameLower,
+        req.body.goals as Record<string, unknown>[],
+        req.body?.activeDailyPlan && typeof req.body.activeDailyPlan === 'object'
+          ? (req.body.activeDailyPlan as Record<string, unknown>)
+          : undefined
+      );
+    }
+
+    const keyId = crypto.randomBytes(6).toString('hex');
+    const secret = crypto.randomBytes(16).toString('hex');
+    const bridgeKey = `fpk_${keyId}_${secret}`;
+    const { salt, hash } = hashSecret(secret);
+    const now = Date.now();
+
+    const record: StoredBridgeKey = {
+      keyId,
+      ownerKey: owner.ownerKey,
+      ...(owner.usernameLower ? { usernameLower: owner.usernameLower } : {}),
+      label,
+      secretSalt: salt,
+      secretHash: hash,
+      allowedOrigins,
+      createdAt: now,
+    };
+
+    bridgeKeyStore.set(keyId, record);
+    saveBridgeKeysToDisk();
+
+    res.status(201).json({
+      bridgeKey,
+      meta: {
+        keyId: record.keyId,
+        label: record.label,
+        allowedOrigins: record.allowedOrigins,
+        createdAt: record.createdAt,
+      },
+    });
+  });
+
+  app.patch('/api/bridge/keys/:keyId', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const keyId = String(req.params.keyId ?? '').trim();
+    const rec = bridgeKeyStore.get(keyId);
+    if (!rec || rec.ownerKey !== owner.ownerKey) {
+      res.status(404).json({ error: 'Bridge key not found.' });
+      return;
+    }
+    rec.allowedOrigins = normalizeOriginList(req.body?.allowedOrigins);
+    bridgeKeyStore.set(keyId, rec);
+    saveBridgeKeysToDisk();
+    res.json({
+      meta: {
+        keyId: rec.keyId,
+        label: rec.label,
+        allowedOrigins: rec.allowedOrigins,
+        createdAt: rec.createdAt,
+        lastUsedAt: rec.lastUsedAt,
+      },
+    });
+  });
+
+  app.delete('/api/bridge/keys/:keyId', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const keyId = String(req.params.keyId ?? '').trim();
+    const rec = bridgeKeyStore.get(keyId);
+    if (!rec || rec.ownerKey !== owner.ownerKey) {
+      res.status(404).json({ error: 'Bridge key not found.' });
+      return;
+    }
+    bridgeKeyStore.delete(keyId);
+    saveBridgeKeysToDisk();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/bridge/snapshot', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    const snap = bridgeSnapshotStore.get(owner.ownerKey);
+    res.json({
+      goals: snap?.goals ?? [],
+      activeDailyPlan: snap?.activeDailyPlan ?? null,
+      updatedAt: snap?.updatedAt ?? 0,
+    });
+  });
+
+  app.put('/api/bridge/snapshot', async (req: Request, res: Response) => {
+    const owner = await resolveBridgeOwner(req);
+    if (!owner) {
+      res.status(401).json({ error: 'Sign in required.' });
+      return;
+    }
+    if (!Array.isArray(req.body?.goals)) {
+      res.status(400).json({ error: 'goals array is required.' });
+      return;
+    }
+
+    const incomingGoals = req.body.goals as Record<string, unknown>[];
+    const existingSnap = bridgeSnapshotStore.get(owner.ownerKey);
+    const mergedMap = new Map<string, Record<string, unknown>>();
+    for (const g of incomingGoals) {
+      if (g && typeof g === 'object' && typeof g.id === 'string') {
+        mergedMap.set(g.id, g);
+      }
+    }
+    // Preserve any newer goal pushed externally by Quran Mushaf or Study Website
+    if (existingSnap && Array.isArray(existingSnap.goals)) {
+      for (const remote of existingSnap.goals) {
+        if (!remote || typeof remote !== 'object' || typeof remote.id !== 'string') continue;
+        const local = mergedMap.get(remote.id);
+        const remoteUpdated = typeof remote.updatedAt === 'number' ? remote.updatedAt : 0;
+        const localUpdated = local && typeof local.updatedAt === 'number' ? local.updatedAt : 0;
+        if (!local && remoteUpdated > Date.now() - 10 * 60_000) {
+          mergedMap.set(remote.id, remote);
+        } else if (local && remoteUpdated > localUpdated) {
+          mergedMap.set(remote.id, remote);
+        }
+      }
+    }
+
+    const finalGoals = Array.from(mergedMap.values());
+    persistBridgeGoalsUpdate(
+      owner.ownerKey,
+      owner.usernameLower,
+      finalGoals,
+      req.body?.activeDailyPlan && typeof req.body.activeDailyPlan === 'object'
+        ? (req.body.activeDailyPlan as Record<string, unknown>)
+        : undefined
+    );
+
+    res.json({ ok: true, goals: finalGoals, updatedAt: Date.now() });
+  });
+
+  // Strict CORS preflight for external app Bridge routes (never wildcard *, no credentials)
+  const applyBridgeCorsIfAllowed = (
+    req: Request,
+    res: Response,
+    allowedOrigins: string[]
+  ) => {
+    const matched = isOriginAllowedForKey(req, allowedOrigins);
+    if (matched) {
+      res.setHeader('Access-Control-Allow-Origin', matched);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Bridge-Key');
+    }
+  };
+
+  app.options(
+    [
+      '/api/bridge/goals',
+      '/api/bridge/goals/:goalId',
+      '/api/bridge/timeline',
+      '/api/bridge/ai-context',
+      '/api/bridge/stream',
+    ],
+    (req: Request, res: Response) => {
+      const keys = Array.from(bridgeKeyStore.values());
+      const hasOpenHttpsKey = keys.some((k) => k.allowedOrigins.length === 0);
+      const unionAllowed = Array.from(new Set(keys.flatMap((k) => k.allowedOrigins)));
+      applyBridgeCorsIfAllowed(req, res, hasOpenHttpsKey ? [] : unionAllowed);
+      res.status(204).end();
+    }
+  );
+
+  app.get('/api/bridge/goals', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+    keyRec.lastUsedAt = Date.now();
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+
+    const { goals, activeDailyPlan, updatedAt } = resolveBridgeGoalsForKey(keyRec);
+    const filterApp = typeof req.query.app === 'string' ? req.query.app.trim() : '';
+    const filterMonth = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+    const filterYear = typeof req.query.year === 'string' ? req.query.year.trim() : '';
+
+    const filteredGoals = goals.filter((g) => {
+      const src = typeof g.appSource === 'string' ? g.appSource : 'focuspair';
+      if (filterApp && src !== filterApp) return false;
+      const months = extractServerGoalMonthKeys(g);
+      if (filterMonth && !months.includes(filterMonth)) return false;
+      if (filterYear && !months.some((m) => m.startsWith(filterYear))) return false;
+      return true;
+    });
+
+    const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+    res.json({
+      updatedAt,
+      goals: filteredGoals,
+      allGoalsCount: goals.length,
+      timeline: {
+        years: digest.years,
+        months: digest.months,
+      },
+      aiText: digest.aiText,
+    });
+  });
+
+  app.post('/api/bridge/goals', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+
+    const rawTitle = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    if (rawTitle.length < 1 || rawTitle.length > 200) {
+      res.status(400).json({ error: 'Goal title (1-200 chars) is required.' });
+      return;
+    }
+
+    const appSource =
+      typeof req.body?.appSource === 'string' && VALID_BRIDGE_APPS.has(req.body.appSource)
+        ? req.body.appSource
+        : 'quran_mushaf';
+    const effortLevel =
+      typeof req.body?.effortLevel === 'string' && VALID_BRIDGE_EFFORTS.has(req.body.effortLevel)
+        ? req.body.effortLevel
+        : 'moderate';
+    const cadence =
+      typeof req.body?.cadence === 'string' &&
+      ['daily', 'custom', 'week', 'month', 'phase'].includes(req.body.cadence)
+        ? req.body.cadence
+        : 'month';
+    const startMonth =
+      typeof req.body?.startMonth === 'string' && /^\d{4}-\d{2}$/.test(req.body.startMonth)
+        ? req.body.startMonth
+        : undefined;
+    const endMonth =
+      typeof req.body?.endMonth === 'string' && /^\d{4}-\d{2}$/.test(req.body.endMonth)
+        ? req.body.endMonth
+        : startMonth;
+    const startDate =
+      typeof req.body?.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.startDate)
+        ? req.body.startDate
+        : undefined;
+    const endDate =
+      typeof req.body?.endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.endDate)
+        ? req.body.endDate
+        : startDate;
+    const externalSummary =
+      typeof req.body?.externalSummary === 'string'
+        ? req.body.externalSummary.trim().slice(0, 1000)
+        : undefined;
+
+    const { goals, activeDailyPlan } = resolveBridgeGoalsForKey(keyRec);
+    const now = Date.now();
+    const rawId =
+      typeof req.body?.id === 'string' && /^[a-zA-Z0-9_-]{2,128}$/.test(req.body.id)
+        ? req.body.id
+        : `goal-${now.toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+
+    const existingIdx = goals.findIndex((g) => g.id === rawId);
+    let savedGoal: Record<string, unknown>;
+
+    if (existingIdx !== -1) {
+      const prev = goals[existingIdx];
+      savedGoal = {
+        ...prev,
+        title: rawTitle,
+        appSource,
+        effortLevel,
+        cadence,
+        ...(startMonth ? { startMonth } : {}),
+        ...(endMonth ? { endMonth } : {}),
+        ...(startDate ? { startDate } : {}),
+        ...(endDate ? { endDate } : {}),
+        ...(externalSummary !== undefined ? { externalSummary } : {}),
+        ...(Array.isArray(req.body?.steps) ? { steps: req.body.steps } : {}),
+        updatedAt: now,
+      };
+      goals[existingIdx] = savedGoal;
+    } else {
+      const totalSteps =
+        typeof req.body?.totalSteps === 'number' && req.body.totalSteps >= 1
+          ? Math.min(365, Math.trunc(req.body.totalSteps))
+          : 1;
+      const completedSteps =
+        typeof req.body?.completedSteps === 'number' && req.body.completedSteps >= 0
+          ? Math.min(totalSteps, Math.trunc(req.body.completedSteps))
+          : 0;
+      const steps = Array.isArray(req.body?.steps)
+        ? req.body.steps
+        : Array.from({ length: totalSteps }, (_, idx) => ({
+            stepNumber: idx + 1,
+            ...(startMonth ? { monthKey: startMonth } : {}),
+            ...(startDate ? { dateLabel: startDate } : {}),
+            priorities: [
+              {
+                id: `pri-${now.toString(36)}-${idx}`,
+                kind: 'priority',
+                text: idx === 0 ? externalSummary || rawTitle : `Milestone ${idx + 1}`,
+                status: idx < completedSteps ? 'done' : 'pending',
+              },
+            ],
+            todos: [],
+            taskText: '',
+            status: idx < completedSteps ? 'done' : 'pending',
+            carryovers: [],
+          }));
+
+      savedGoal = {
+        id: rawId,
+        title: rawTitle,
+        cadence,
+        unit: 'days',
+        totalSteps: steps.length,
+        ...(startDate ? { startDate } : {}),
+        ...(endDate ? { endDate } : {}),
+        ...(startMonth ? { startMonth } : {}),
+        ...(endMonth ? { endMonth } : {}),
+        accent: appSource === 'quran_mushaf' ? 'emerald' : appSource === 'study_site' ? 'amber' : 'sky',
+        appSource,
+        effortLevel,
+        ...(externalSummary ? { externalSummary } : {}),
+        scopePlans: {},
+        steps,
+        trailingCarryovers: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      goals.unshift(savedGoal);
+    }
+
+    keyRec.lastUsedAt = now;
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+    persistBridgeGoalsUpdate(keyRec.ownerKey, keyRec.usernameLower, goals, activeDailyPlan);
+
+    const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+    res.status(existingIdx !== -1 ? 200 : 201).json({
+      goal: savedGoal,
+      aiText: digest.aiText,
+      updatedAt: now,
+    });
+  });
+
+  app.patch('/api/bridge/goals/:goalId', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+
+    const goalId = String(req.params.goalId ?? '').trim();
+    const { goals, activeDailyPlan } = resolveBridgeGoalsForKey(keyRec);
+    const idx = goals.findIndex((g) => g.id === goalId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Goal not found.' });
+      return;
+    }
+
+    const current = { ...goals[idx] };
+    const now = Date.now();
+    if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+      current.title = req.body.title.trim().slice(0, 200);
+    }
+    if (typeof req.body?.appSource === 'string' && VALID_BRIDGE_APPS.has(req.body.appSource)) {
+      current.appSource = req.body.appSource;
+    }
+    if (typeof req.body?.effortLevel === 'string' && VALID_BRIDGE_EFFORTS.has(req.body.effortLevel)) {
+      current.effortLevel = req.body.effortLevel;
+    }
+    if (typeof req.body?.externalSummary === 'string') {
+      current.externalSummary = req.body.externalSummary.trim().slice(0, 1000);
+    }
+    if (typeof req.body?.completedSteps === 'number' && Array.isArray(current.steps)) {
+      const targetDone = Math.max(0, Math.min(current.steps.length, Math.trunc(req.body.completedSteps)));
+      current.steps = (current.steps as Record<string, unknown>[]).map((s, sIdx) => ({
+        ...s,
+        status: sIdx < targetDone ? 'done' : 'pending',
+      }));
+    } else if (Array.isArray(req.body?.steps)) {
+      current.steps = req.body.steps;
+      current.totalSteps = req.body.steps.length;
+    }
+    current.updatedAt = now;
+    goals[idx] = current;
+
+    keyRec.lastUsedAt = now;
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+    persistBridgeGoalsUpdate(keyRec.ownerKey, keyRec.usernameLower, goals, activeDailyPlan);
+
+    res.json({ goal: current, updatedAt: now });
+  });
+
+  app.delete('/api/bridge/goals/:goalId', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+
+    const goalId = String(req.params.goalId ?? '').trim();
+    const { goals, activeDailyPlan } = resolveBridgeGoalsForKey(keyRec);
+    const nextGoals = goals.filter((g) => g.id !== goalId);
+    if (nextGoals.length === goals.length) {
+      res.status(404).json({ error: 'Goal not found.' });
+      return;
+    }
+    keyRec.lastUsedAt = Date.now();
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+    persistBridgeGoalsUpdate(keyRec.ownerKey, keyRec.usernameLower, nextGoals, activeDailyPlan);
+
+    res.json({ ok: true, deletedGoalId: goalId, updatedAt: Date.now() });
+  });
+
+  app.get('/api/bridge/timeline', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+    keyRec.lastUsedAt = Date.now();
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+
+    const { goals, activeDailyPlan, updatedAt } = resolveBridgeGoalsForKey(keyRec);
+    const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+    res.json({
+      updatedAt,
+      totalGoals: digest.totalGoals,
+      years: digest.years,
+      months: digest.months,
+    });
+  });
+
+  app.get('/api/bridge/ai-context', (req: Request, res: Response) => {
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (!keyRec) {
+      res.status(401).json({ error: 'Missing or invalid X-Bridge-Key / Bearer token.' });
+      return;
+    }
+    applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+    keyRec.lastUsedAt = Date.now();
+    bridgeKeyStore.set(keyRec.keyId, keyRec);
+
+    const { goals, activeDailyPlan, updatedAt } = resolveBridgeGoalsForKey(keyRec);
+    const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+    if (req.query.format === 'text' || req.query.format === 'markdown') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.send(digest.aiText);
+      return;
+    }
+    res.json({
+      updatedAt,
+      ...digest,
+    });
+  });
+
+  // Real-time Server-Sent Events (SSE) live-sync stream for FocusPair + Quran Mushaf + Study Website
+  app.get('/api/bridge/stream', async (req: Request, res: Response) => {
+    let ownerKey: string | null = null;
+    let goals: Record<string, unknown>[] = [];
+    let activeDailyPlan: Record<string, unknown> | undefined;
+    let updatedAt = Date.now();
+
+    const keyRec = verifyBridgeKey(extractBridgeKeyCredential(req));
+    if (keyRec) {
+      applyBridgeCorsIfAllowed(req, res, keyRec.allowedOrigins);
+      keyRec.lastUsedAt = Date.now();
+      bridgeKeyStore.set(keyRec.keyId, keyRec);
+      ownerKey = keyRec.ownerKey;
+      const resolved = resolveBridgeGoalsForKey(keyRec);
+      goals = resolved.goals;
+      activeDailyPlan = resolved.activeDailyPlan;
+      updatedAt = resolved.updatedAt;
+    } else {
+      const owner = await resolveBridgeOwner(req);
+      if (!owner) {
+        res.status(401).json({ error: 'Missing or invalid Bridge Key or owner token.' });
+        return;
+      }
+      ownerKey = owner.ownerKey;
+      const snap = bridgeSnapshotStore.get(owner.ownerKey);
+      const acc = owner.usernameLower ? accountStore.get(owner.usernameLower) : undefined;
+      if (acc && (!snap || acc.updatedAt >= snap.updatedAt)) {
+        goals = Array.isArray(acc.goals) ? (acc.goals as Record<string, unknown>[]) : [];
+        activeDailyPlan = acc.activeDailyPlan;
+        updatedAt = acc.updatedAt;
+      } else if (snap) {
+        goals = Array.isArray(snap.goals) ? snap.goals : [];
+        activeDailyPlan = snap.activeDailyPlan;
+        updatedAt = snap.updatedAt;
+      }
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const subscribers = bridgeSseSubscribers.get(ownerKey) ?? new Set<Response>();
+    subscribers.add(res);
+    bridgeSseSubscribers.set(ownerKey, subscribers);
+
+    const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+    const initialPayload = JSON.stringify({
+      type: 'sync',
+      updatedAt,
+      goals,
+      allGoalsCount: goals.length,
+      timeline: {
+        years: digest.years,
+        months: digest.months,
+      },
+      aiText: digest.aiText,
+    });
+    res.write(`event: sync\ndata: ${initialPayload}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(`: ping\n\n`);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      const currentSet = bridgeSseSubscribers.get(ownerKey!);
+      if (currentSet) {
+        currentSet.delete(res);
+        if (currentSet.size === 0) {
+          bridgeSseSubscribers.delete(ownerKey!);
+        }
+      }
+    });
+  });
 
   // Companion reply + live To-Do task extraction + check-in preference updates
   app.post('/api/chat', async (req: Request, res: Response) => {
@@ -1400,10 +2718,11 @@ Write a warm, grounded 1-2 sentence check-in:
     }
   });
 
-  // HTTP server shared by Express, /api/live, and /api/room
+  // HTTP server shared by Express, /api/live, /api/room, and /api/bridge-ws
   const server = http.createServer(app);
   const liveWss = new WebSocketServer({ noServer: true });
   const roomWss = new WebSocketServer({ noServer: true });
+  const bridgeWss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url ?? '').split('?')[0];
@@ -1415,9 +2734,83 @@ Write a warm, grounded 1-2 sentence check-in:
       roomWss.handleUpgrade(request, socket, head, (ws) => {
         roomWss.emit('connection', ws, request);
       });
+    } else if (urlPath === '/api/bridge-ws') {
+      bridgeWss.handleUpgrade(request, socket, head, (ws) => {
+        bridgeWss.emit('connection', ws, request);
+      });
     } else {
       socket.destroy();
     }
+  });
+
+  bridgeWss.on('connection', (ws: WebSocket) => {
+    let authedOwnerKey: string | null = null;
+    const authTimeout = setTimeout(() => {
+      if (!authedOwnerKey) {
+        try {
+          ws.close(4001, 'Auth timeout');
+        } catch {
+          // Ignore
+        }
+      }
+    }, 10000);
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as { type?: string; bridgeKey?: string };
+        if (msg.type === 'ping') {
+          ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+          return;
+        }
+        if (msg.type === 'auth' && typeof msg.bridgeKey === 'string') {
+          const keyRec = verifyBridgeKey(msg.bridgeKey.trim());
+          if (!keyRec) {
+            ws.send(JSON.stringify({ type: 'error', error: 'Invalid Bridge Key.' }));
+            ws.close(4003, 'Unauthorized');
+            return;
+          }
+          clearTimeout(authTimeout);
+          authedOwnerKey = keyRec.ownerKey;
+          keyRec.lastUsedAt = Date.now();
+          bridgeKeyStore.set(keyRec.keyId, keyRec);
+
+          const subs = bridgeWsSubscribers.get(keyRec.ownerKey) ?? new Set<WebSocket>();
+          subs.add(ws);
+          bridgeWsSubscribers.set(keyRec.ownerKey, subs);
+
+          const { goals, activeDailyPlan, updatedAt } = resolveBridgeGoalsForKey(keyRec);
+          const digest = buildServerTimelineDigest(goals, activeDailyPlan);
+          ws.send(
+            JSON.stringify({
+              type: 'sync',
+              updatedAt,
+              goals,
+              allGoalsCount: goals.length,
+              timeline: {
+                years: digest.years,
+                months: digest.months,
+              },
+              aiText: digest.aiText,
+            })
+          );
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+      if (authedOwnerKey) {
+        const subs = bridgeWsSubscribers.get(authedOwnerKey);
+        if (subs) {
+          subs.delete(ws);
+          if (subs.size === 0) {
+            bridgeWsSubscribers.delete(authedOwnerKey);
+          }
+        }
+      }
+    });
   });
 
   // Co-Study Room WebSocket (Presence, Shared Video Sync, WebRTC peer camera signaling)
@@ -1816,6 +3209,7 @@ Always use your tools (addTask, editTask, deleteTask, completeTask, addSubtasks,
     try {
       liveWss.close();
       roomWss.close();
+      bridgeWss.close();
       server.close(() => process.exit(0));
     } catch {
       process.exit(0);

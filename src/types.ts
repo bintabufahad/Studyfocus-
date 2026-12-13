@@ -186,6 +186,15 @@ export interface GoalScopePlan {
   todos: GoalTaskEntry[];
 }
 
+export type ConnectedAppSource =
+  | 'focuspair'
+  | 'quran_mushaf'
+  | 'study_site'
+  | 'arabic'
+  | 'personal';
+
+export type GoalEffortLevel = 'light' | 'moderate' | 'high';
+
 export interface GoalPlan {
   id: string;
   title: string;
@@ -198,6 +207,9 @@ export interface GoalPlan {
   endMonth?: string; // YYYY-MM
   phaseConfig?: PhaseConfig;
   accent: StudySessionCard['accent'];
+  appSource?: ConnectedAppSource;
+  effortLevel?: GoalEffortLevel;
+  externalSummary?: string;
   scopePlans?: Record<string, GoalScopePlan>;
   steps: GoalStep[];
   trailingCarryovers?: GoalCarryoverItem[];
@@ -321,6 +333,15 @@ export interface ChecklistTableRecord {
   updatedAt: number;
 }
 
+export interface ConnectedAppSettings {
+  sharedHubId?: string;
+  collaboratorEmails: string[];
+  allowedOrigins: string[];
+  mushafAppUrl?: string;
+  studySiteUrl?: string;
+  updatedAt: number;
+}
+
 export interface UserProfile {
   id: string;
   name: string;
@@ -337,6 +358,7 @@ export interface UserProfile {
   dailyHistory?: DailyPlanRecord[];
   scheduledDailyPlans?: Record<string, DailyPlanRecord>;
   gamification?: GamificationStats;
+  connectedApps?: ConnectedAppSettings;
   isCloudAccount?: boolean;
   // Legacy fallback fields kept optional for smooth migration
   timerSettings?: TimerSettings;
@@ -379,5 +401,12 @@ export interface SharedVideoState {
   updatedBy: string;
 }
 
-export type AppView = 'hub' | 'workspace' | 'goals' | 'checklists' | 'daylog' | 'history';
+export type AppView =
+  | 'hub'
+  | 'workspace'
+  | 'goals'
+  | 'connected'
+  | 'checklists'
+  | 'daylog'
+  | 'history';
 

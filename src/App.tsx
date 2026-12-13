@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, GripVertical, Minimize2, Sparkles, Video } from 'lucide-react';
 import { CompanionStage } from './components/CompanionStage';
 import { ChecklistTableSection } from './components/ChecklistTableSection';
+import { ConnectedAppsView } from './components/ConnectedAppsView';
 import { CoStudyRoomPanel, fallbackCopyText } from './components/CoStudyRoomPanel';
 import { DailyGoalFloatingWidget } from './components/DailyGoalFloatingWidget';
 import { DayLogView } from './components/DayLogView';
 import { GoalsView } from './components/GoalsView';
 import { HistoryDashboardView } from './components/HistoryDashboardView';
 import { ParticleBackground } from './components/ParticleBackground';
+import { OfflineIndicator } from './components/PWAInstallButton';
 import { ProfileOnboardingModal } from './components/ProfileOnboardingModal';
 import { SessionTimerBar } from './components/SessionTimerBar';
 import { StudySessionsHub } from './components/StudySessionsHub';
@@ -20,6 +22,7 @@ import type {
   AppView,
   ChecklistTableRecord,
   CompanionPose,
+  ConnectedAppSettings,
   CustomDateLogSheet,
   CycleDayLog,
   DailyPlanRecord,
@@ -41,12 +44,15 @@ import type {
   WorkspacePanelMode,
 } from './types';
 import {
+  createBridgeKey,
   createDefaultDailyPlan,
   createDefaultDayLog,
   createNewProfile,
   createStudyCard,
   DEFAULT_GAMIFICATION_STATS,
   DEFAULT_TIMER_SETTINGS,
+  deleteBridgeKey,
+  fetchBridgeKeys,
   fetchCurrentAccount,
   hydrateDailyPlanWithGoalsAndSchedule,
   loadActiveProfileId,
@@ -57,8 +63,12 @@ import {
   loginWithPairCode,
   loginWithSyncKey,
   logoutAccount,
+  mergeSyncedGoals,
   migrateProfile,
+  normalizeConnectedApps,
   normalizeStudyCards,
+  pullBridgeSnapshotGoals,
+  pushBridgeSnapshot,
   recoverLegacyDeviceAccount,
   registerAccount,
   requestDevicePairCode,
@@ -69,16 +79,25 @@ import {
   saveAuthToken,
   saveProfiles,
   saveTimerSnapshot,
+  subscribeBridgeLiveStream,
   syncAccountCards,
   toLocalDateKey,
+  updateBridgeKeyOrigins,
+  type BridgeKeyMetadata,
   type ServerAccountResponse,
 } from './utils/profileStorage';
 import {
+  buildSharedHubIdForUser,
+  deleteSharedHubGoal,
+  discoverSharedHubIdsForCollaborator,
+  getFirebaseIdToken,
   loadFirebaseUserWorkspace,
   saveFirebaseUserWorkspace,
   signInWithGoogleFirebase,
   signOutGoogleFirebase,
   subscribeFirebaseAuth,
+  subscribeSharedHubGoals,
+  syncSharedGoalHub,
   testFirestoreConnection,
 } from './utils/firebaseClient';
 import { applyGoalCompletionReward, computeCyclePhaseForDay } from './utils/goalRewards';
@@ -167,6 +186,13 @@ export default function App() {
   );
   const suppressNextFirebasePushRef = useRef(false);
   const hasUnsyncedFirebaseRef = useRef(false);
+  const suppressNextBridgePushRef = useRef(false);
+  const lastBridgeGoalSyncSigRef = useRef<string>('');
+
+  const [bridgeKeys, setBridgeKeys] = useState<BridgeKeyMetadata[]>([]);
+  const [isSyncingConnectedHub, setIsSyncingConnectedHub] = useState(false);
+  const [selectedGoalForJump, setSelectedGoalForJump] = useState<string | null>(null);
+  const [discoveredCollabHubIds, setDiscoveredCollabHubIds] = useState<string[]>([]);
 
   const activeProfile =
     profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null;
@@ -209,6 +235,14 @@ export default function App() {
     () => activeProfile?.scheduledDailyPlans ?? {},
     [activeProfile?.scheduledDailyPlans]
   );
+  const connectedApps = useMemo<ConnectedAppSettings>(
+    () => normalizeConnectedApps(activeProfile?.connectedApps),
+    [activeProfile?.connectedApps]
+  );
+  const sharedHubId = useMemo(() => {
+    if (connectedApps.sharedHubId) return connectedApps.sharedHubId;
+    return firebaseUser ? buildSharedHubIdForUser(firebaseUser.uid) : null;
+  }, [connectedApps.sharedHubId, firebaseUser]);
   const gamification = activeProfile?.gamification ?? DEFAULT_GAMIFICATION_STATS;
 
   const [activeView, setActiveView] = useState<AppView>('hub');
@@ -433,6 +467,7 @@ export default function App() {
           activeDailyPlan: account.activeDailyPlan ?? createDefaultDailyPlan(),
           dailyHistory: account.dailyHistory ?? [],
           gamification: account.gamification ?? DEFAULT_GAMIFICATION_STATS,
+          connectedApps: normalizeConnectedApps(account.connectedApps),
           isCloudAccount: true,
         };
         return [cloudProfile, ...localGuests];
@@ -560,6 +595,9 @@ export default function App() {
   const cloudSyncGamification = activeProfile?.isCloudAccount
     ? activeProfile.gamification ?? DEFAULT_GAMIFICATION_STATS
     : null;
+  const cloudSyncConnectedApps = activeProfile?.isCloudAccount
+    ? activeProfile.connectedApps
+    : undefined;
   useEffect(() => {
     if (!authToken || !cloudSyncCards) return;
     if (suppressNextCloudPushRef.current) {
@@ -586,6 +624,7 @@ export default function App() {
           dateRangeLogs: cloudSyncDateRangeLogs ?? undefined,
           cycleLogs: cloudSyncCycleLogs ?? undefined,
           scheduledDailyPlans: cloudSyncScheduledDailyPlans ?? undefined,
+          connectedApps: cloudSyncConnectedApps,
         }
       );
       if (ok) {
@@ -600,6 +639,7 @@ export default function App() {
     authToken,
     cloudSyncCards,
     cloudSyncChecklistTables,
+    cloudSyncConnectedApps,
     cloudSyncCustomDateLogs,
     cloudSyncDateRangeLogs,
     cloudSyncCycleLogs,
@@ -631,6 +671,7 @@ export default function App() {
             dateRangeLogs: activeProfile.dateRangeLogs ?? [],
             cycleLogs: activeProfile.cycleLogs ?? {},
             scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
+            connectedApps: activeProfile.connectedApps,
           }
         );
       }
@@ -1391,6 +1432,7 @@ export default function App() {
         activeDailyPlan: account.activeDailyPlan ?? createDefaultDailyPlan(),
         dailyHistory: account.dailyHistory ?? [],
         gamification: account.gamification ?? DEFAULT_GAMIFICATION_STATS,
+        connectedApps: normalizeConnectedApps(account.connectedApps),
         isCloudAccount: true,
       };
       setProfiles((prev) => [
@@ -1445,6 +1487,7 @@ export default function App() {
             dateRangeLogs: activeProfile.dateRangeLogs ?? [],
             cycleLogs: activeProfile.cycleLogs ?? {},
             scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
+            connectedApps: activeProfile.connectedApps,
           }
         : undefined;
 
@@ -1531,6 +1574,7 @@ export default function App() {
           dateRangeLogs: source.dateRangeLogs ?? [],
           cycleLogs: source.cycleLogs ?? {},
           scheduledDailyPlans: source.scheduledDailyPlans ?? {},
+          connectedApps: source.connectedApps,
         }
       : undefined;
 
@@ -1651,6 +1695,7 @@ export default function App() {
           dateRangeLogs: activeProfile.dateRangeLogs ?? [],
           cycleLogs: activeProfile.cycleLogs ?? {},
           scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
+          connectedApps: activeProfile.connectedApps,
         }
       );
     }
@@ -1804,6 +1849,11 @@ export default function App() {
           (migrated.gamification?.xp ?? 0) > (profile.gamification?.xp ?? 0)
             ? migrated.gamification
             : profile.gamification,
+        connectedApps:
+          migrated.connectedApps &&
+          (migrated.connectedApps.updatedAt ?? 0) > (profile.connectedApps?.updatedAt ?? 0)
+            ? migrated.connectedApps
+            : profile.connectedApps,
       };
     });
     setCompanionCaption(`Restored data from backup into "${activeProfile.name}".`);
@@ -3043,13 +3093,316 @@ export default function App() {
 
   const handleUpdateGoals = useCallback(
     (updater: (prev: GoalPlan[]) => GoalPlan[]) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        goals: updater(profile.goals ?? []),
-      }));
+      updateActiveProfile((profile) => {
+        const prevGoals = profile.goals ?? [];
+        const nextGoals = updater(prevGoals);
+        if (firebaseUser && sharedHubId && nextGoals.length < prevGoals.length) {
+          const nextIds = new Set(nextGoals.map((g) => g.id));
+          for (const g of prevGoals) {
+            if (!nextIds.has(g.id)) {
+              void deleteSharedHubGoal(sharedHubId, g.id).catch((err) => {
+                console.error('Failed to remove deleted goal from shared hub:', err);
+              });
+            }
+          }
+        }
+        return {
+          ...profile,
+          goals: nextGoals,
+        };
+      });
+    },
+    [firebaseUser, sharedHubId, updateActiveProfile]
+  );
+
+  const handleUpdateConnectedApps = useCallback(
+    (updater: (prev: ConnectedAppSettings) => ConnectedAppSettings) => {
+      updateActiveProfile((profile) => {
+        const current = normalizeConnectedApps(profile.connectedApps);
+        const next = updater(current);
+        return {
+          ...profile,
+          connectedApps: {
+            ...next,
+            updatedAt: Date.now(),
+          },
+        };
+      });
     },
     [updateActiveProfile]
   );
+
+  const getOwnerTokens = useCallback(async () => {
+    const firebaseIdToken = firebaseUser ? await getFirebaseIdToken() : null;
+    return { authToken, firebaseIdToken };
+  }, [authToken, firebaseUser]);
+
+  // Load Connected App Bridge Keys when signed into FocusPair or Google Firebase
+  useEffect(() => {
+    let cancelled = false;
+    if (!authToken && !firebaseUser) {
+      setBridgeKeys([]);
+      return;
+    }
+    void (async () => {
+      try {
+        const { firebaseIdToken } = await getOwnerTokens();
+        const keys = await fetchBridgeKeys(authToken, firebaseIdToken);
+        if (!cancelled) setBridgeKeys(keys);
+      } catch {
+        // Ignore bridge key list failure when signed out
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, firebaseUser, getOwnerTokens]);
+
+  // Discover any shared Firestore hubs where current Google user is a collaborator
+  useEffect(() => {
+    let cancelled = false;
+    if (!firebaseUser?.email) {
+      setDiscoveredCollabHubIds([]);
+      return;
+    }
+    void discoverSharedHubIdsForCollaborator(firebaseUser.email)
+      .then((ids) => {
+        if (!cancelled) setDiscoveredCollabHubIds(ids);
+      })
+      .catch((err) => {
+        console.error('Failed to discover shared collaborator hubs:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.email]);
+
+  // Automatic debounced Bridge API snapshot sync (also pulls newer external updates)
+  const bridgeGoalsSignature = useMemo(
+    () =>
+      `${goals.map((g) => `${g.id}:${g.updatedAt}`).join('|')}@${activeDailyPlan.updatedAt ?? 0}`,
+    [activeDailyPlan.updatedAt, goals]
+  );
+
+  useEffect(() => {
+    if (!activeProfile || (!authToken && !firebaseUser)) return;
+    if (suppressNextBridgePushRef.current) {
+      suppressNextBridgePushRef.current = false;
+      lastBridgeGoalSyncSigRef.current = bridgeGoalsSignature;
+      return;
+    }
+    if (bridgeGoalsSignature === lastBridgeGoalSyncSigRef.current) return;
+
+    const timer = window.setTimeout(async () => {
+      const { firebaseIdToken } = await getOwnerTokens();
+      if (!authToken && !firebaseIdToken) return;
+      const res = await pushBridgeSnapshot(
+        authToken,
+        firebaseIdToken,
+        goals,
+        activeDailyPlan
+      );
+      if (res.ok) {
+        lastBridgeGoalSyncSigRef.current = bridgeGoalsSignature;
+        if (res.remoteGoals && res.remoteGoals.length > 0) {
+          handleUpdateGoals((prev) => {
+            const merged = mergeSyncedGoals(prev, res.remoteGoals ?? []);
+            if (merged.changed) {
+              suppressNextBridgePushRef.current = true;
+              return merged.merged;
+            }
+            return prev;
+          });
+        }
+      }
+    }, 600);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    activeDailyPlan,
+    activeProfile,
+    authToken,
+    bridgeGoalsSignature,
+    firebaseUser,
+    getOwnerTokens,
+    goals,
+    handleUpdateGoals,
+  ]);
+
+  // Real-time Bridge SSE live sync (receives instant updates from Quran Mushaf & Study Website)
+  useEffect(() => {
+    if (!activeProfile || (!authToken && !firebaseUser)) return;
+    const unsubscribe = subscribeBridgeLiveStream(
+      () => getOwnerTokens().then((t) => ({ authToken, firebaseIdToken: t.firebaseIdToken })),
+      (remoteGoals) => {
+        handleUpdateGoals((prev) => {
+          const merged = mergeSyncedGoals(prev, remoteGoals);
+          if (merged.changed) {
+            suppressNextBridgePushRef.current = true;
+            return merged.merged;
+          }
+          return prev;
+        });
+      }
+    );
+    return unsubscribe;
+  }, [activeProfile, authToken, firebaseUser, getOwnerTokens, handleUpdateGoals]);
+
+  // Pull external app updates from Bridge on window focus
+  useEffect(() => {
+    const handleFocusBridgePull = () => {
+      if (document.hidden || (!authToken && !firebaseUser)) return;
+      void (async () => {
+        const { firebaseIdToken } = await getOwnerTokens();
+        if (!authToken && !firebaseIdToken) return;
+        const remote = await pullBridgeSnapshotGoals(authToken, firebaseIdToken);
+        if (!remote || remote.length === 0) return;
+        handleUpdateGoals((prev) => {
+          const merged = mergeSyncedGoals(prev, remote);
+          if (merged.changed) {
+            suppressNextBridgePushRef.current = true;
+            return merged.merged;
+          }
+          return prev;
+        });
+      })();
+    };
+    window.addEventListener('focus', handleFocusBridgePull);
+    return () => window.removeEventListener('focus', handleFocusBridgePull);
+  }, [authToken, firebaseUser, getOwnerTokens, handleUpdateGoals]);
+
+  // Automatic debounced Firebase Shared Goal Hub sync (for Quran Mushaf + Collaborators)
+  useEffect(() => {
+    if (!firebaseUser || !activeProfile) return;
+    const timer = window.setTimeout(() => {
+      void syncSharedGoalHub(
+        firebaseUser.uid,
+        firebaseUser.email || '',
+        firebaseUser.displayName || activeProfile.name,
+        goals,
+        activeDailyPlan,
+        connectedApps
+      ).catch((err) => {
+        console.error('Firebase shared hub sync failed:', err);
+      });
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [activeDailyPlan, activeProfile, connectedApps, firebaseUser, goals]);
+
+  // Real-time Firestore listener for external goals written by Quran Mushaf / Study Website
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const hubIds = Array.from(
+      new Set([sharedHubId, ...discoveredCollabHubIds].filter((id): id is string => Boolean(id)))
+    );
+    if (hubIds.length === 0) return;
+
+    const unsubs = hubIds.map((hubId) =>
+      subscribeSharedHubGoals(hubId, (remoteGoals) => {
+        handleUpdateGoals((prev) => {
+          const merged = mergeSyncedGoals(prev, remoteGoals);
+          if (merged.changed) {
+            suppressNextBridgePushRef.current = true;
+            return merged.merged;
+          }
+          return prev;
+        });
+      })
+    );
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [discoveredCollabHubIds, firebaseUser, handleUpdateGoals, sharedHubId]);
+
+  const handleCreateBridgeKey = useCallback(
+    async (label: string, allowedOrigins: string[]): Promise<string> => {
+      const { firebaseIdToken } = await getOwnerTokens();
+      const { bridgeKey, meta } = await createBridgeKey(authToken, firebaseIdToken, {
+        label,
+        allowedOrigins,
+        goals,
+        activeDailyPlan,
+      });
+      setBridgeKeys((prev) => [meta, ...prev.filter((k) => k.keyId !== meta.keyId)]);
+      return bridgeKey;
+    },
+    [activeDailyPlan, authToken, getOwnerTokens, goals]
+  );
+
+  const handleUpdateBridgeOrigins = useCallback(
+    async (keyId: string, allowedOrigins: string[]) => {
+      const { firebaseIdToken } = await getOwnerTokens();
+      const updated = await updateBridgeKeyOrigins(
+        authToken,
+        firebaseIdToken,
+        keyId,
+        allowedOrigins
+      );
+      if (updated) {
+        setBridgeKeys((prev) => prev.map((k) => (k.keyId === keyId ? updated : k)));
+      }
+    },
+    [authToken, getOwnerTokens]
+  );
+
+  const handleDeleteBridgeKey = useCallback(
+    async (keyId: string) => {
+      const { firebaseIdToken } = await getOwnerTokens();
+      const ok = await deleteBridgeKey(authToken, firebaseIdToken, keyId);
+      if (ok) {
+        setBridgeKeys((prev) => prev.filter((k) => k.keyId !== keyId));
+      }
+    },
+    [authToken, getOwnerTokens]
+  );
+
+  const handleSyncBridgeAndHubNow = useCallback(async () => {
+    setIsSyncingConnectedHub(true);
+    try {
+      const { firebaseIdToken } = await getOwnerTokens();
+      if (authToken || firebaseIdToken) {
+        const res = await pushBridgeSnapshot(authToken, firebaseIdToken, goals, activeDailyPlan);
+        if (res.remoteGoals && res.remoteGoals.length > 0) {
+          handleUpdateGoals((prev) => {
+            const merged = mergeSyncedGoals(prev, res.remoteGoals ?? []);
+            if (merged.changed) {
+              suppressNextBridgePushRef.current = true;
+              return merged.merged;
+            }
+            return prev;
+          });
+        }
+        const keys = await fetchBridgeKeys(authToken, firebaseIdToken);
+        setBridgeKeys(keys);
+      }
+
+      if (firebaseUser && activeProfile) {
+        await syncSharedGoalHub(
+          firebaseUser.uid,
+          firebaseUser.email || '',
+          firebaseUser.displayName || activeProfile.name,
+          goals,
+          activeDailyPlan,
+          connectedApps
+        );
+        if (firebaseUser.email) {
+          const ids = await discoverSharedHubIdsForCollaborator(firebaseUser.email);
+          setDiscoveredCollabHubIds(ids);
+        }
+      }
+    } finally {
+      setIsSyncingConnectedHub(false);
+    }
+  }, [
+    activeDailyPlan,
+    activeProfile,
+    authToken,
+    connectedApps,
+    firebaseUser,
+    getOwnerTokens,
+    goals,
+    handleUpdateGoals,
+  ]);
 
   const handleUpdateChecklistTables = useCallback(
     (updater: (prev: ChecklistTableRecord[]) => ChecklistTableRecord[]) => {
@@ -3682,6 +4035,7 @@ export default function App() {
           scheduledDailyPlans={scheduledDailyPlans}
           gamification={gamification}
           cycleLogs={cycleLogs}
+          initialSelectedGoalId={selectedGoalForJump}
           onUpdateGoals={handleUpdateGoals}
           onUpdateDailyPlan={handleUpdateDailyPlan}
           onUpdateDailyHistory={handleUpdateDailyHistory}
@@ -3689,6 +4043,30 @@ export default function App() {
           onUpdateGamification={handleUpdateGamification}
           onUpdateCycleLog={handleUpdateCycleLog}
           onOpenDayLogTab={() => setActiveView('daylog')}
+          onOpenConnectedTab={() => setActiveView('connected')}
+        />
+      ) : activeView === 'connected' ? (
+        <ConnectedAppsView
+          profileName={profileName}
+          goals={goals}
+          activeDailyPlan={activeDailyPlan}
+          connectedApps={connectedApps}
+          isCloudAccountSignedIn={Boolean((authToken && activeProfile?.isCloudAccount) || firebaseUser)}
+          firebaseEmail={firebaseUser?.email ?? null}
+          sharedHubId={sharedHubId}
+          bridgeKeys={bridgeKeys}
+          isSyncingHub={isSyncingConnectedHub}
+          onUpdateConnectedApps={handleUpdateConnectedApps}
+          onCreateBridgeKey={handleCreateBridgeKey}
+          onUpdateBridgeOrigins={handleUpdateBridgeOrigins}
+          onDeleteBridgeKey={handleDeleteBridgeKey}
+          onSyncBridgeAndHubNow={handleSyncBridgeAndHubNow}
+          onOpenGoalInGoalsTab={(goalId) => {
+            setSelectedGoalForJump(goalId);
+            setActiveView('goals');
+          }}
+          onOpenAccountModal={() => setIsProfileModalOpen(true)}
+          onConnectGoogleFirebase={handleGoogleFirebaseSignIn}
         />
       ) : activeView === 'checklists' ? (
         <ChecklistTableSection
@@ -3778,6 +4156,8 @@ export default function App() {
         onImportCardsBackup={handleImportCardsBackup}
         onImportFullProfileBackup={handleImportFullProfileBackup}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

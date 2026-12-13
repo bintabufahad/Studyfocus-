@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -36,12 +36,14 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ConnectedAppSource,
   CycleDayLog,
   CycleFlowLevel,
   DailyPlanRecord,
   GamificationStats,
   GoalCadence,
   GoalCarryoverItem,
+  GoalEffortLevel,
   GoalPhaseKind,
   GoalPlan,
   GoalScopePlan,
@@ -52,6 +54,12 @@ import type {
   PriorityDeadline,
   StudySessionCard,
 } from '../types';
+import {
+  ACTIVE_APP_SOURCES,
+  APP_SOURCE_META,
+  buildConnectedTimelineDigest,
+  EFFORT_LEVEL_META,
+} from '../utils/connectedAppsSummary';
 import {
   addDaysToDateKey,
   applyGoalCompletionReward,
@@ -87,6 +95,7 @@ interface GoalsViewProps {
   scheduledDailyPlans: Record<string, DailyPlanRecord>;
   gamification: GamificationStats;
   cycleLogs: Record<string, CycleDayLog>;
+  initialSelectedGoalId?: string | null;
   onUpdateGoals: (updater: (prev: GoalPlan[]) => GoalPlan[]) => void;
   onUpdateDailyPlan: (updater: (prev: DailyPlanRecord) => DailyPlanRecord) => void;
   onUpdateDailyHistory: (updater: (prev: DailyPlanRecord[]) => DailyPlanRecord[]) => void;
@@ -96,6 +105,7 @@ interface GoalsViewProps {
   onUpdateGamification: (updater: (prev: GamificationStats) => GamificationStats) => void;
   onUpdateCycleLog: (dateKey: string, updater: (prev: CycleDayLog) => CycleDayLog) => void;
   onOpenDayLogTab?: () => void;
+  onOpenConnectedTab?: () => void;
 }
 
 interface FloatingEvent {
@@ -1129,6 +1139,7 @@ export function GoalsView({
   scheduledDailyPlans,
   gamification,
   cycleLogs,
+  initialSelectedGoalId,
   onUpdateGoals,
   onUpdateDailyPlan,
   onUpdateDailyHistory,
@@ -1136,12 +1147,29 @@ export function GoalsView({
   onUpdateGamification,
   onUpdateCycleLog,
   onOpenDayLogTab,
+  onOpenConnectedTab,
 }: GoalsViewProps) {
   const todayIso = toLocalDateKey(Date.now());
   const currentMonthKey = todayIso.slice(0, 7);
 
   // 'daily' = Today's Auto-Expiring Daily Plan; 'creator' = Build Challenge; or GoalPlan.id
-  const [activeSelection, setActiveSelection] = useState<'daily' | 'creator' | string>('daily');
+  const [activeSelection, setActiveSelection] = useState<'daily' | 'creator' | string>(() =>
+    initialSelectedGoalId && goals.some((g) => g.id === initialSelectedGoalId)
+      ? initialSelectedGoalId
+      : 'daily'
+  );
+  const lastAppliedJumpRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      initialSelectedGoalId &&
+      initialSelectedGoalId !== lastAppliedJumpRef.current &&
+      goals.some((g) => g.id === initialSelectedGoalId)
+    ) {
+      lastAppliedJumpRef.current = initialSelectedGoalId;
+      setActiveSelection(initialSelectedGoalId);
+    }
+  }, [initialSelectedGoalId, goals]);
+
   const [showTrophies, setShowTrophies] = useState(false);
   const [showDailyHistory, setShowDailyHistory] = useState(false);
   const [showGoalImportDrawer, setShowGoalImportDrawer] = useState(false);
@@ -1161,6 +1189,8 @@ export function GoalsView({
   const [titleError, setTitleError] = useState(false);
   const [creatorCadence, setCreatorCadence] = useState<Exclude<GoalCadence, 'daily'>>('week');
   const [accent, setAccent] = useState<StudySessionCard['accent']>('sky');
+  const [creatorAppSource, setCreatorAppSource] = useState<ConnectedAppSource>('focuspair');
+  const [creatorEffortLevel, setCreatorEffortLevel] = useState<GoalEffortLevel>('moderate');
 
   // Custom Calendar (string-backed total days so user can erase, cut & type freely)
   const [startDate, setStartDate] = useState<string>(() => todayIso);
@@ -2154,6 +2184,8 @@ export function GoalsView({
           : undefined,
       phaseConfig,
       accent,
+      appSource: creatorAppSource,
+      effortLevel: creatorEffortLevel,
       steps,
       trailingCarryovers: [],
       createdAt: now,
@@ -3703,25 +3735,37 @@ export function GoalsView({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              setActiveSelection((cur) => (cur === 'creator' ? 'daily' : 'creator'))
-            }
-            className="bio-btn-primary flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold"
-          >
-            {activeSelection === 'creator' ? (
-              <>
-                <Sun className="h-4 w-4" />
-                Back to Daily Plan
-              </>
-            ) : (
-              <>
-                <Plus className="h-4 w-4" />
-                New Challenge
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenConnectedTab && (
+              <button
+                type="button"
+                onClick={onOpenConnectedTab}
+                className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-3 py-2 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
+              >
+                <Link2 className="h-3.5 w-3.5 text-cyan-300" />
+                Connected Apps &amp; Months
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={() =>
+                setActiveSelection((cur) => (cur === 'creator' ? 'daily' : 'creator'))
+              }
+              className="bio-btn-primary flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold"
+            >
+              {activeSelection === 'creator' ? (
+                <>
+                  <Sun className="h-4 w-4" />
+                  Back to Daily Plan
+                </>
+              ) : (
+                <>
+                  <Plus className="h-4 w-4" />
+                  New Challenge
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -3828,6 +3872,24 @@ export function GoalsView({
                 </div>
 
                 <div className="mt-2 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-medium ${
+                        APP_SOURCE_META[g.appSource ?? 'focuspair'].badgeClass
+                      }`}
+                    >
+                      {APP_SOURCE_META[g.appSource ?? 'focuspair'].shortLabel}
+                    </span>
+                    {g.effortLevel && (
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-medium ${
+                          EFFORT_LEVEL_META[g.effortLevel].badgeClass
+                        }`}
+                      >
+                        {EFFORT_LEVEL_META[g.effortLevel].shortLabel}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex items-center justify-between text-[11px] text-slate-300/80">
                     <span className="capitalize">
                       {g.cadence} · {dayProg.label}
@@ -5087,6 +5149,94 @@ export function GoalsView({
               )}
             </div>
 
+            {/* App Source & Effort Load (Synced across Quran Mushaf & Study Website) */}
+            <div className="grid grid-cols-1 gap-4 rounded-xl border border-cyan-200/14 bg-[#04111b]/65 p-4 sm:grid-cols-2">
+              <div>
+                <p className="mb-2 text-xs font-medium text-cyan-200/85">
+                  Connect to App
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {ACTIVE_APP_SOURCES.map((key) => {
+                    const meta = APP_SOURCE_META[key];
+                    const active = creatorAppSource === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          setCreatorAppSource(key);
+                          if (key === 'quran_mushaf') setAccent('emerald');
+                          else if (key === 'study_site') setAccent('amber');
+                        }}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bio-glow-chip'
+                            : 'border-cyan-200/15 bg-slate-950/55 text-slate-300 hover:border-cyan-300/40'
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-2 text-xs font-medium text-cyan-200/85">
+                  Effort / Monthly Load
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {(Object.keys(EFFORT_LEVEL_META) as GoalEffortLevel[]).map((eff) => {
+                    const meta = EFFORT_LEVEL_META[eff];
+                    const active = creatorEffortLevel === eff;
+                    return (
+                      <button
+                        key={eff}
+                        type="button"
+                        onClick={() => setCreatorEffortLevel(eff)}
+                        className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'bio-glow-chip'
+                            : 'border-cyan-200/15 bg-slate-950/55 text-slate-300 hover:border-cyan-300/40'
+                        }`}
+                      >
+                        {meta.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {(() => {
+                const targetMonthKey =
+                  creatorCadence === 'month'
+                    ? monthStart
+                    : creatorCadence === 'custom'
+                      ? startDate.slice(0, 7)
+                      : currentMonthKey;
+                const digest = buildConnectedTimelineDigest(goals, activeDailyPlan);
+                const existingBucket = digest.monthsMap[targetMonthKey];
+                if (!existingBucket) return null;
+                const isHeavy =
+                  existingBucket.loadStatus === 'heavy' ||
+                  existingBucket.loadStatus === 'busy';
+                return (
+                  <div
+                    className={`sm:col-span-2 rounded-lg border px-3 py-2 text-[11px] ${
+                      isHeavy
+                        ? 'border-amber-300/35 bg-amber-400/10 text-amber-100'
+                        : 'border-cyan-200/15 bg-slate-950/50 text-slate-300'
+                    }`}
+                  >
+                    <strong className="font-semibold">
+                      {existingBucket.monthLabel} Capacity Check:
+                    </strong>{' '}
+                    {existingBucket.advisoryText}
+                  </div>
+                );
+              })()}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="text-xs text-slate-300/80">
                 Builds{' '}
@@ -5153,6 +5303,50 @@ export function GoalsView({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Connected app source"
+                  value={activeGoal.appSource ?? 'focuspair'}
+                  onChange={(e) => {
+                    const nextApp = e.target.value as ConnectedAppSource;
+                    onUpdateGoals((prev) =>
+                      prev.map((item) =>
+                        item.id === activeGoal.id
+                          ? { ...item, appSource: nextApp, updatedAt: Date.now() }
+                          : item
+                      )
+                    );
+                  }}
+                  className="bio-input cursor-pointer rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  {ACTIVE_APP_SOURCES.map((key) => (
+                    <option key={key} value={key} className="bg-slate-950">
+                      App: {APP_SOURCE_META[key].label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Goal effort level"
+                  value={activeGoal.effortLevel ?? 'moderate'}
+                  onChange={(e) => {
+                    const nextEff = e.target.value as GoalEffortLevel;
+                    onUpdateGoals((prev) =>
+                      prev.map((item) =>
+                        item.id === activeGoal.id
+                          ? { ...item, effortLevel: nextEff, updatedAt: Date.now() }
+                          : item
+                      )
+                    );
+                  }}
+                  className="bio-input cursor-pointer rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  {(Object.keys(EFFORT_LEVEL_META) as GoalEffortLevel[]).map((eff) => (
+                    <option key={eff} value={eff} className="bg-slate-950">
+                      Load: {EFFORT_LEVEL_META[eff].shortLabel}
+                    </option>
+                  ))}
+                </select>
+
                 <button
                   type="button"
                   onClick={() => handleToggleGoalSync(activeGoal.id)}

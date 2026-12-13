@@ -28,7 +28,7 @@
     },
     "WorkspaceSection": {
       "title": "WorkspaceSection",
-      "description": "Chunked native map payload for a user's FocusPair workspace data (core, dayLogs, goalsAndCycle, dailyPlans).",
+      "description": "Chunked native map payload for a user's FocusPair workspace data (core, dayLogs, goalsAndCycle, dailyPlans, connectedApps).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -38,7 +38,7 @@
         },
         "section": {
           "type": "string",
-          "enum": ["core", "dayLogs", "goalsAndCycle", "dailyPlans"],
+          "enum": ["core", "dayLogs", "goalsAndCycle", "dailyPlans", "connectedApps"],
           "maxLength": 32
         },
         "payload": {
@@ -50,6 +50,158 @@
         }
       },
       "required": ["ownerId", "section", "payload", "updatedAt"]
+    },
+    "SharedGoalHub": {
+      "title": "SharedGoalHub",
+      "description": "Cross-app goal synchronization hub connecting FocusPair, Quran Mushaf, and Study Website with AI-readable monthly/yearly timelines.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "collaboratorEmails": {
+          "type": "array"
+        },
+        "aiSummaryText": {
+          "type": "string",
+          "maxLength": 24000
+        },
+        "monthlySummary": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "ownerEmail",
+        "title",
+        "collaboratorEmails",
+        "aiSummaryText",
+        "monthlySummary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SharedGoalItem": {
+      "title": "SharedGoalItem",
+      "description": "Synchronized goal record shared across FocusPair, Quran Mushaf, and Study Website.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hubId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "goalId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "appSource": {
+          "type": "string",
+          "enum": ["focuspair", "quran_mushaf", "study_site", "arabic", "personal"],
+          "maxLength": 32
+        },
+        "effortLevel": {
+          "type": "string",
+          "enum": ["light", "moderate", "high"],
+          "maxLength": 16
+        },
+        "cadence": {
+          "type": "string",
+          "enum": ["daily", "custom", "week", "month", "phase"],
+          "maxLength": 16
+        },
+        "startDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "endDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "startMonth": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "endMonth": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "totalSteps": {
+          "type": "integer"
+        },
+        "completedSteps": {
+          "type": "integer"
+        },
+        "progressPercent": {
+          "type": "integer"
+        },
+        "externalSummary": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "goalData": {
+          "type": "object"
+        },
+        "updatedByApp": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "hubId",
+        "goalId",
+        "title",
+        "appSource",
+        "effortLevel",
+        "cadence",
+        "totalSteps",
+        "completedSteps",
+        "progressPercent",
+        "goalData",
+        "updatedByApp",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -59,7 +211,15 @@
     },
     "/users/{userId}/workspace/{sectionId}": {
       "schema": { "$ref": "#/entities/WorkspaceSection" },
-      "description": "Partitioned user workspace documents (core, dayLogs, goalsAndCycle, dailyPlans)."
+      "description": "Partitioned user workspace documents (core, dayLogs, goalsAndCycle, dailyPlans, connectedApps)."
+    },
+    "/sharedHubs/{hubId}": {
+      "schema": { "$ref": "#/entities/SharedGoalHub" },
+      "description": "Cross-app goal hub shared between FocusPair, Quran Mushaf, and verified collaborator Study Website accounts."
+    },
+    "/sharedHubs/{hubId}/goals/{goalId}": {
+      "schema": { "$ref": "#/entities/SharedGoalItem" },
+      "description": "Synced goal items inside a SharedGoalHub with appSource, effortLevel, and month/year schedule."
     }
   }
 }

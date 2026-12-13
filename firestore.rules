@@ -22,10 +22,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedEmailUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isVerifiedOwner(userId) {
-      return isSignedIn() &&
-        request.auth.token.email_verified == true &&
-        request.auth.uid == userId;
+      return isVerifiedEmailUser() && request.auth.uid == userId;
     }
 
     function isValidUserAccount(data, userId) {
@@ -57,8 +59,145 @@ service cloud.firestore {
         data.section.size() >= 1 &&
         data.section.size() <= 32 &&
         data.section == sectionId &&
-        sectionId in ['core', 'dayLogs', 'goalsAndCycle', 'dailyPlans'] &&
+        sectionId in ['core', 'dayLogs', 'goalsAndCycle', 'dailyPlans', 'connectedApps'] &&
         data.payload is map &&
+        data.updatedAt is timestamp;
+    }
+
+    function isHubCollaboratorData(hubData) {
+      return isVerifiedEmailUser() &&
+        request.auth.token.email is string &&
+        hubData.collaboratorEmails is list &&
+        (request.auth.token.email in hubData.collaboratorEmails ||
+          request.auth.token.email.lower() in hubData.collaboratorEmails);
+    }
+
+    function canAccessHubData(hubData) {
+      return isVerifiedEmailUser() &&
+        (hubData.ownerId == request.auth.uid || isHubCollaboratorData(hubData));
+    }
+
+    function canAccessHub(hubId) {
+      return isVerifiedEmailUser() &&
+        exists(/databases/$(database)/documents/sharedHubs/$(hubId)) &&
+        canAccessHubData(get(/databases/$(database)/documents/sharedHubs/$(hubId)).data);
+    }
+
+    function isValidSharedGoalHub(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'ownerEmail',
+          'title',
+          'collaboratorEmails',
+          'aiSummaryText',
+          'monthlySummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'ownerEmail',
+          'title',
+          'collaboratorEmails',
+          'aiSummaryText',
+          'monthlySummary',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerEmail is string &&
+        data.ownerEmail.size() >= 3 &&
+        data.ownerEmail.size() <= 160 &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 120 &&
+        data.collaboratorEmails is list &&
+        data.collaboratorEmails.size() <= 10 &&
+        (data.collaboratorEmails.size() == 0 ||
+          (data.collaboratorEmails[0] is string &&
+            data.collaboratorEmails[0].size() >= 3 &&
+            data.collaboratorEmails[0].size() <= 160)) &&
+        data.aiSummaryText is string &&
+        data.aiSummaryText.size() <= 24000 &&
+        data.monthlySummary is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSharedGoalItem(data, hubId, goalId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'hubId',
+          'goalId',
+          'title',
+          'appSource',
+          'effortLevel',
+          'cadence',
+          'totalSteps',
+          'completedSteps',
+          'progressPercent',
+          'goalData',
+          'updatedByApp',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'hubId',
+          'goalId',
+          'title',
+          'appSource',
+          'effortLevel',
+          'cadence',
+          'startDate',
+          'endDate',
+          'startMonth',
+          'endMonth',
+          'totalSteps',
+          'completedSteps',
+          'progressPercent',
+          'externalSummary',
+          'goalData',
+          'updatedByApp',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        isValidId(data.hubId) &&
+        data.hubId == hubId &&
+        isValidId(data.goalId) &&
+        data.goalId == goalId &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.appSource is string &&
+        data.appSource.size() <= 32 &&
+        data.appSource in ['focuspair', 'quran_mushaf', 'study_site', 'arabic', 'personal'] &&
+        data.effortLevel is string &&
+        data.effortLevel.size() <= 16 &&
+        data.effortLevel in ['light', 'moderate', 'high'] &&
+        data.cadence is string &&
+        data.cadence.size() <= 16 &&
+        data.cadence in ['daily', 'custom', 'week', 'month', 'phase'] &&
+        (!('startDate' in data) || (data.startDate is string && data.startDate.size() <= 32)) &&
+        (!('endDate' in data) || (data.endDate is string && data.endDate.size() <= 32)) &&
+        (!('startMonth' in data) || (data.startMonth is string && data.startMonth.size() <= 16)) &&
+        (!('endMonth' in data) || (data.endMonth is string && data.endMonth.size() <= 16)) &&
+        data.totalSteps is int &&
+        data.totalSteps >= 0 &&
+        data.totalSteps <= 1000 &&
+        data.completedSteps is int &&
+        data.completedSteps >= 0 &&
+        data.completedSteps <= 1000 &&
+        data.progressPercent is int &&
+        data.progressPercent >= 0 &&
+        data.progressPercent <= 100 &&
+        (!('externalSummary' in data) || (data.externalSummary is string && data.externalSummary.size() <= 1000)) &&
+        data.goalData is map &&
+        data.updatedByApp is string &&
+        data.updatedByApp.size() >= 1 &&
+        data.updatedByApp.size() <= 40 &&
+        data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
@@ -104,6 +243,94 @@ service cloud.firestore {
         allow delete: if isValidId(userId) &&
           isValidId(sectionId) &&
           isVerifiedOwner(userId);
+      }
+    }
+
+    match /sharedHubs/{hubId} {
+      allow get: if isValidId(hubId) && canAccessHubData(existing());
+      allow list: if isVerifiedEmailUser() &&
+        (resource.data.ownerId == request.auth.uid ||
+          (request.auth.token.email is string &&
+            resource.data.collaboratorEmails is list &&
+            (request.auth.token.email in resource.data.collaboratorEmails ||
+              request.auth.token.email.lower() in resource.data.collaboratorEmails)));
+      allow create: if isValidId(hubId) &&
+        isVerifiedEmailUser() &&
+        isValidSharedGoalHub(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(hubId) &&
+        isVerifiedEmailUser() &&
+        isValidSharedGoalHub(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Tier 1: Hub Owner can manage collaborators, title, and sync summaries
+          (isVerifiedOwner(existing().ownerId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'collaboratorEmails',
+              'aiSummaryText',
+              'monthlySummary',
+              'updatedAt'
+            ])) ||
+          // Tier 2: Verified Collaborator can refresh sync summaries after updating goals
+          (isHubCollaboratorData(existing()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'aiSummaryText',
+              'monthlySummary',
+              'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(hubId) && isVerifiedOwner(existing().ownerId);
+
+      match /goals/{goalId} {
+        allow get: if isValidId(hubId) &&
+          isValidId(goalId) &&
+          canAccessHub(hubId);
+        allow list: if isValidId(hubId) &&
+          canAccessHub(hubId) &&
+          existing().hubId == hubId;
+        allow create: if isValidId(hubId) &&
+          isValidId(goalId) &&
+          isVerifiedEmailUser() &&
+          isValidSharedGoalItem(incoming(), hubId, goalId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canAccessHub(hubId);
+        allow update: if isValidId(hubId) &&
+          isValidId(goalId) &&
+          isVerifiedEmailUser() &&
+          isValidSharedGoalItem(incoming(), hubId, goalId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().hubId == existing().hubId &&
+          incoming().goalId == existing().goalId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          canAccessHub(hubId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'appSource',
+            'effortLevel',
+            'cadence',
+            'startDate',
+            'endDate',
+            'startMonth',
+            'endMonth',
+            'totalSteps',
+            'completedSteps',
+            'progressPercent',
+            'externalSummary',
+            'goalData',
+            'updatedByApp',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(hubId) &&
+          isValidId(goalId) &&
+          canAccessHub(hubId);
       }
     }
   }

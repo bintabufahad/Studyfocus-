@@ -1,4 +1,5 @@
 import type { AppView } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopBarProps {
   activeView: AppView;
@@ -25,14 +26,17 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="fp-topbar relative z-20 mx-auto flex w-full shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 sm:px-6 lg:px-8">
-      {/* Left: Crisp FocusPair wordmark */}
-      <button
-        type="button"
-        onClick={() => onSelectView('hub')}
-        className="font-display cursor-pointer text-base font-semibold tracking-tight text-slate-100 transition-colors hover:text-cyan-200 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300"
-      >
-        FocusPair
-      </button>
+      {/* Left: Crisp FocusPair wordmark + compact icon-only install sign */}
+      <div className="flex items-center gap-2.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => onSelectView('hub')}
+          className="font-display cursor-pointer text-base font-semibold tracking-tight text-slate-100 transition-colors hover:text-cyan-200 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300"
+        >
+          FocusPair
+        </button>
+        <PWAInstallButton />
+      </div>
 
       {/* Right: Concise single-line navigation links + workspace action when inside a session */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 sm:gap-x-6">
@@ -73,6 +77,18 @@ export function TopBar({
             }`}
           >
             Goals
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectView('connected')}
+            className={`cursor-pointer text-sm font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-cyan-300 ${
+              activeView === 'connected'
+                ? 'text-cyan-300 underline decoration-cyan-300 decoration-2 underline-offset-8 drop-shadow-[0_0_8px_rgba(103,232,249,0.5)]'
+                : 'text-slate-300/80 hover:text-cyan-100'
+            }`}
+          >
+            Connected
           </button>
 
           <button
