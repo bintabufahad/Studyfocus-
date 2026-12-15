@@ -350,6 +350,74 @@
           animation: none;
         }
       }
+
+      /* Pure Black & White A4 Print Studio Rules */
+      @page {
+        size: A4 portrait;
+        margin: 8mm;
+      }
+
+      @media print {
+        html,
+        body,
+        #root {
+          background: #ffffff !important;
+          color: #000000 !important;
+          width: 100% !important;
+          height: auto !important;
+          min-height: 0 !important;
+          overflow: visible !important;
+          margin: 0 !important;
+          padding: 0 !important;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+
+        canvas,
+        header.fp-topbar,
+        .no-print {
+          display: none !important;
+        }
+
+        .print-root {
+          display: block !important;
+          padding: 0 !important;
+          margin: 0 !important;
+          max-width: none !important;
+          width: 100% !important;
+          background: #ffffff !important;
+          color: #000000 !important;
+        }
+
+        .printable-sheet {
+          box-shadow: none !important;
+          border: none !important;
+          border-radius: 0 !important;
+          margin: 0 auto !important;
+          padding: 0 !important;
+          width: 194mm !important;
+          max-width: 194mm !important;
+          min-height: 0 !important;
+          background: #ffffff !important;
+          color: #000000 !important;
+        }
+
+        .printable-sheet input,
+        .printable-sheet textarea {
+          color: #000000 !important;
+          background: transparent !important;
+        }
+
+        .printable-sheet input::placeholder,
+        .printable-sheet textarea::placeholder {
+          color: transparent !important;
+        }
+
+        .print-avoid-break {
+          break-inside: avoid;
+          page-break-inside: avoid;
+        }
+      }
     </style>
   </head>
   <body class="antialiased selection:bg-cyan-400/25 selection:text-cyan-100">

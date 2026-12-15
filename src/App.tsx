@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, GripVertical, Minimize2, Sparkles, Video } from 'lucide-react';
 import { CompanionStage } from './components/CompanionStage';
-import { ChecklistTableSection } from './components/ChecklistTableSection';
 import { ConnectedAppsView } from './components/ConnectedAppsView';
 import { CoStudyRoomPanel, fallbackCopyText } from './components/CoStudyRoomPanel';
-import { DailyGoalFloatingWidget } from './components/DailyGoalFloatingWidget';
-import { DayLogView } from './components/DayLogView';
 import { GoalsView } from './components/GoalsView';
 import { HistoryDashboardView } from './components/HistoryDashboardView';
 import { ParticleBackground } from './components/ParticleBackground';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { PrintableStudioView } from './components/PrintableStudioView';
 import { ProfileOnboardingModal } from './components/ProfileOnboardingModal';
 import { SessionTimerBar } from './components/SessionTimerBar';
 import { StudySessionsHub } from './components/StudySessionsHub';
@@ -20,17 +18,11 @@ import { useLiveVoice, type LiveToolAction } from './hooks/useLiveVoice';
 import { useStudyRoom } from './hooks/useStudyRoom';
 import type {
   AppView,
-  ChecklistTableRecord,
+  ArchivedCompletedTask,
   CompanionPose,
   ConnectedAppSettings,
-  CustomDateLogSheet,
-  CycleDayLog,
   DailyPlanRecord,
-  DateRangeLogSheet,
-  DayLogEntry,
-  GamificationStats,
   GoalPlan,
-  GoalStep,
   PlaylistItem,
   SessionLog,
   SprintPhase,
@@ -72,7 +64,6 @@ import {
   recoverLegacyDeviceAccount,
   registerAccount,
   requestDevicePairCode,
-  resolveMatchingStepIndexForDate,
   rolloverExpiredDailyPlan,
   rotateAccountSyncKey,
   saveActiveProfileId,
@@ -100,11 +91,57 @@ import {
   syncSharedGoalHub,
   testFirestoreConnection,
 } from './utils/firebaseClient';
-import { applyGoalCompletionReward, computeCyclePhaseForDay } from './utils/goalRewards';
 import { playCueSound } from './utils/soundCues';
 
 function makeId(prefix = 'id'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function mergeArchivedItems(
+  profile: UserProfile,
+  card: Pick<StudySessionCard, 'id' | 'title'>,
+  tasksToArchive: TaskItem[],
+  logsToArchive: SessionLog[] = [],
+  useUniqueResetIds = false
+): {
+  archivedCompletedTasks: ArchivedCompletedTask[];
+  archivedSessionLogs: SessionLog[];
+} {
+  const now = Date.now();
+  const existingTasks = profile.archivedCompletedTasks ?? [];
+  const existingLogs = profile.archivedSessionLogs ?? [];
+
+  const newArchivedTasks: ArchivedCompletedTask[] = tasksToArchive
+    .filter((t) => t.completed)
+    .map((t) => ({
+      id: useUniqueResetIds ? makeId('arch') : t.id,
+      title: t.title,
+      cardId: card.id,
+      cardTitle: card.title,
+      completedAt: t.completedAt ?? now,
+      createdAt: t.createdAt,
+      subtaskCount: t.subtasks.length,
+    }));
+
+  const seenTaskIds = new Set<string>();
+  const archivedCompletedTasks = [...newArchivedTasks, ...existingTasks]
+    .filter((item) => {
+      if (seenTaskIds.has(item.id)) return false;
+      seenTaskIds.add(item.id);
+      return true;
+    })
+    .slice(0, 500);
+
+  const seenLogIds = new Set<string>();
+  const archivedSessionLogs = [...logsToArchive, ...existingLogs]
+    .filter((log) => {
+      if (seenLogIds.has(log.id)) return false;
+      seenLogIds.add(log.id);
+      return true;
+    })
+    .slice(0, 300);
+
+  return { archivedCompletedTasks, archivedSessionLogs };
 }
 
 function buildSessionOpeningQuestion(name: string, cardTitle: string, hasTasks: boolean): string {
@@ -199,10 +236,6 @@ export default function App() {
   const profileName = activeProfile?.name ?? 'Guest';
   const studyCards = activeProfile?.studyCards ?? [];
   const goals = useMemo(() => activeProfile?.goals ?? [], [activeProfile?.goals]);
-  const checklistTables = useMemo(
-    () => activeProfile?.checklistTables ?? [],
-    [activeProfile?.checklistTables]
-  );
   const activeDailyPlan = useMemo(
     () => activeProfile?.activeDailyPlan ?? createDefaultDailyPlan(),
     [activeProfile?.activeDailyPlan]
@@ -210,26 +243,6 @@ export default function App() {
   const dailyHistory = useMemo(
     () => activeProfile?.dailyHistory ?? [],
     [activeProfile?.dailyHistory]
-  );
-  const activeDayLog = useMemo(
-    () => activeProfile?.activeDayLog ?? createDefaultDayLog(),
-    [activeProfile?.activeDayLog]
-  );
-  const dayLogHistory = useMemo(
-    () => activeProfile?.dayLogHistory ?? [],
-    [activeProfile?.dayLogHistory]
-  );
-  const customDateLogs = useMemo(
-    () => activeProfile?.customDateLogs ?? [],
-    [activeProfile?.customDateLogs]
-  );
-  const dateRangeLogs = useMemo(
-    () => activeProfile?.dateRangeLogs ?? [],
-    [activeProfile?.dateRangeLogs]
-  );
-  const cycleLogs = useMemo(
-    () => activeProfile?.cycleLogs ?? {},
-    [activeProfile?.cycleLogs]
   );
   const scheduledDailyPlans = useMemo(
     () => activeProfile?.scheduledDailyPlans ?? {},
@@ -243,7 +256,6 @@ export default function App() {
     if (connectedApps.sharedHubId) return connectedApps.sharedHubId;
     return firebaseUser ? buildSharedHubIdForUser(firebaseUser.uid) : null;
   }, [connectedApps.sharedHubId, firebaseUser]);
-  const gamification = activeProfile?.gamification ?? DEFAULT_GAMIFICATION_STATS;
 
   const [activeView, setActiveView] = useState<AppView>('hub');
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
@@ -313,8 +325,10 @@ export default function App() {
   }, [activeCard?.activePlaylistId, cardPlaylists]);
 
   const totalLogsCount = useMemo(
-    () => studyCards.reduce((sum, c) => sum + c.sessionLogs.length, 0),
-    [studyCards]
+    () =>
+      studyCards.reduce((sum, c) => sum + c.sessionLogs.length, 0) +
+      (activeProfile?.archivedSessionLogs?.length ?? 0),
+    [activeProfile?.archivedSessionLogs?.length, studyCards]
   );
 
   const [pose, setPose] = useState<CompanionPose>('coffee');
@@ -468,6 +482,8 @@ export default function App() {
           dailyHistory: account.dailyHistory ?? [],
           gamification: account.gamification ?? DEFAULT_GAMIFICATION_STATS,
           connectedApps: normalizeConnectedApps(account.connectedApps),
+          archivedCompletedTasks: account.archivedCompletedTasks ?? [],
+          archivedSessionLogs: account.archivedSessionLogs ?? [],
           isCloudAccount: true,
         };
         return [cloudProfile, ...localGuests];
@@ -598,6 +614,12 @@ export default function App() {
   const cloudSyncConnectedApps = activeProfile?.isCloudAccount
     ? activeProfile.connectedApps
     : undefined;
+  const cloudSyncArchivedTasks = activeProfile?.isCloudAccount
+    ? activeProfile.archivedCompletedTasks ?? []
+    : null;
+  const cloudSyncArchivedLogs = activeProfile?.isCloudAccount
+    ? activeProfile.archivedSessionLogs ?? []
+    : null;
   useEffect(() => {
     if (!authToken || !cloudSyncCards) return;
     if (suppressNextCloudPushRef.current) {
@@ -625,6 +647,8 @@ export default function App() {
           cycleLogs: cloudSyncCycleLogs ?? undefined,
           scheduledDailyPlans: cloudSyncScheduledDailyPlans ?? undefined,
           connectedApps: cloudSyncConnectedApps,
+          archivedCompletedTasks: cloudSyncArchivedTasks ?? undefined,
+          archivedSessionLogs: cloudSyncArchivedLogs ?? undefined,
         }
       );
       if (ok) {
@@ -637,6 +661,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     authToken,
+    cloudSyncArchivedLogs,
+    cloudSyncArchivedTasks,
     cloudSyncCards,
     cloudSyncChecklistTables,
     cloudSyncConnectedApps,
@@ -672,6 +698,8 @@ export default function App() {
             cycleLogs: activeProfile.cycleLogs ?? {},
             scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
             connectedApps: activeProfile.connectedApps,
+            archivedCompletedTasks: activeProfile.archivedCompletedTasks ?? [],
+            archivedSessionLogs: activeProfile.archivedSessionLogs ?? [],
           }
         );
       }
@@ -1433,6 +1461,8 @@ export default function App() {
         dailyHistory: account.dailyHistory ?? [],
         gamification: account.gamification ?? DEFAULT_GAMIFICATION_STATS,
         connectedApps: normalizeConnectedApps(account.connectedApps),
+        archivedCompletedTasks: account.archivedCompletedTasks ?? [],
+        archivedSessionLogs: account.archivedSessionLogs ?? [],
         isCloudAccount: true,
       };
       setProfiles((prev) => [
@@ -1488,6 +1518,8 @@ export default function App() {
             cycleLogs: activeProfile.cycleLogs ?? {},
             scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
             connectedApps: activeProfile.connectedApps,
+            archivedCompletedTasks: activeProfile.archivedCompletedTasks ?? [],
+            archivedSessionLogs: activeProfile.archivedSessionLogs ?? [],
           }
         : undefined;
 
@@ -1575,6 +1607,8 @@ export default function App() {
           cycleLogs: source.cycleLogs ?? {},
           scheduledDailyPlans: source.scheduledDailyPlans ?? {},
           connectedApps: source.connectedApps,
+          archivedCompletedTasks: source.archivedCompletedTasks ?? [],
+          archivedSessionLogs: source.archivedSessionLogs ?? [],
         }
       : undefined;
 
@@ -1696,6 +1730,8 @@ export default function App() {
           cycleLogs: activeProfile.cycleLogs ?? {},
           scheduledDailyPlans: activeProfile.scheduledDailyPlans ?? {},
           connectedApps: activeProfile.connectedApps,
+          archivedCompletedTasks: activeProfile.archivedCompletedTasks ?? [],
+          archivedSessionLogs: activeProfile.archivedSessionLogs ?? [],
         }
       );
     }
@@ -1854,13 +1890,43 @@ export default function App() {
           (migrated.connectedApps.updatedAt ?? 0) > (profile.connectedApps?.updatedAt ?? 0)
             ? migrated.connectedApps
             : profile.connectedApps,
+        archivedCompletedTasks: (() => {
+          const seen = new Set<string>();
+          return [
+            ...(profile.archivedCompletedTasks ?? []),
+            ...(migrated.archivedCompletedTasks ?? []),
+          ]
+            .filter((t) => {
+              if (seen.has(t.id)) return false;
+              seen.add(t.id);
+              return true;
+            })
+            .slice(0, 500);
+        })(),
+        archivedSessionLogs: (() => {
+          const seen = new Set<string>();
+          return [
+            ...(profile.archivedSessionLogs ?? []),
+            ...(migrated.archivedSessionLogs ?? []),
+          ]
+            .filter((l) => {
+              if (seen.has(l.id)) return false;
+              seen.add(l.id);
+              return true;
+            })
+            .slice(0, 300);
+        })(),
       };
     });
     setCompanionCaption(`Restored data from backup into "${activeProfile.name}".`);
   };
 
-  const handleCreateCard = (title: string, accent: StudySessionCard['accent']) => {
-    const card = createStudyCard(title, accent);
+  const handleCreateCard = (
+    title: string,
+    accent: StudySessionCard['accent'],
+    isTemporary = false
+  ) => {
+    const card = createStudyCard(title, accent, undefined, isTemporary);
     updateActiveProfile((profile) => ({
       ...profile,
       studyCards: [card, ...profile.studyCards],
@@ -1922,10 +1988,20 @@ export default function App() {
   };
 
   const handleDeleteCard = (cardId: string) => {
-    updateActiveProfile((profile) => ({
-      ...profile,
-      studyCards: profile.studyCards.filter((c) => c.id !== cardId),
-    }));
+    updateActiveProfile((profile) => {
+      const target = profile.studyCards.find((c) => c.id === cardId);
+      const archived = target
+        ? mergeArchivedItems(profile, target, target.tasks, target.sessionLogs)
+        : {
+            archivedCompletedTasks: profile.archivedCompletedTasks ?? [],
+            archivedSessionLogs: profile.archivedSessionLogs ?? [],
+          };
+      return {
+        ...profile,
+        ...archived,
+        studyCards: profile.studyCards.filter((c) => c.id !== cardId),
+      };
+    });
     if (activeCardId === cardId) {
       setActiveCardId(null);
       setActiveView('hub');
@@ -1937,10 +2013,14 @@ export default function App() {
 
   const applyTaskActions = useCallback(
     (actions: TaskAction[]) => {
-      if (!actions || actions.length === 0) return;
+      if (!actions || actions.length === 0 || !activeCardId) return;
 
-      updateActiveCard((card) => {
-        let next = [...card.tasks];
+      updateActiveProfile((profile) => {
+        const targetCard = profile.studyCards.find((c) => c.id === activeCardId);
+        if (!targetCard) return profile;
+
+        let next = [...targetCard.tasks];
+        const removedCompleted: TaskItem[] = [];
 
         for (const act of actions) {
           if (act.action === 'add_task' && act.title) {
@@ -1983,9 +2063,10 @@ export default function App() {
                 (act.title && t.title.toLowerCase().includes(act.title.toLowerCase()))
             );
             if (targetIdx !== -1) {
-              const removedId = next[targetIdx].id;
+              const removed = next[targetIdx];
+              if (removed.completed) removedCompleted.push(removed);
               next = next.filter((_, i) => i !== targetIdx);
-              if (activeTaskIdRef.current === removedId) {
+              if (activeTaskIdRef.current === removed.id) {
                 setActiveTaskId(next.find((t) => !t.completed)?.id ?? null);
               }
             }
@@ -2034,10 +2115,24 @@ export default function App() {
           }
         }
 
-        return { ...card, tasks: next };
+        const archived =
+          removedCompleted.length > 0
+            ? mergeArchivedItems(profile, targetCard, removedCompleted)
+            : {
+                archivedCompletedTasks: profile.archivedCompletedTasks ?? [],
+                archivedSessionLogs: profile.archivedSessionLogs ?? [],
+              };
+
+        return {
+          ...profile,
+          ...archived,
+          studyCards: profile.studyCards.map((c) =>
+            c.id === activeCardId ? { ...c, tasks: next } : c
+          ),
+        };
       });
     },
-    [updateActiveCard]
+    [activeCardId, updateActiveProfile]
   );
 
   const handleLiveToolAction = useCallback(
@@ -2655,10 +2750,28 @@ export default function App() {
   };
 
   const handleDeleteTask = (taskId: string) => {
-    updateActiveCard((c) => ({
-      ...c,
-      tasks: c.tasks.filter((t) => t.id !== taskId),
-    }));
+    if (!activeCardId) return;
+    updateActiveProfile((profile) => {
+      const card = profile.studyCards.find((c) => c.id === activeCardId);
+      if (!card) return profile;
+      const target = card.tasks.find((t) => t.id === taskId);
+      const archived =
+        target && target.completed
+          ? mergeArchivedItems(profile, card, [target])
+          : {
+              archivedCompletedTasks: profile.archivedCompletedTasks ?? [],
+              archivedSessionLogs: profile.archivedSessionLogs ?? [],
+            };
+      return {
+        ...profile,
+        ...archived,
+        studyCards: profile.studyCards.map((c) =>
+          c.id === activeCardId
+            ? { ...c, tasks: c.tasks.filter((t) => t.id !== taskId) }
+            : c
+        ),
+      };
+    });
     if (activeTaskId === taskId) setActiveTaskId(null);
   };
 
@@ -2770,10 +2883,75 @@ export default function App() {
   };
 
   const handleClearCompleted = () => {
-    updateActiveCard((c) => ({
-      ...c,
-      tasks: c.tasks.filter((t) => !t.completed),
-    }));
+    if (!activeCardId) return;
+    updateActiveProfile((profile) => {
+      const card = profile.studyCards.find((c) => c.id === activeCardId);
+      if (!card) return profile;
+      const archived = mergeArchivedItems(profile, card, card.tasks);
+      return {
+        ...profile,
+        ...archived,
+        studyCards: profile.studyCards.map((c) =>
+          c.id === activeCardId
+            ? { ...c, tasks: c.tasks.filter((t) => !t.completed) }
+            : c
+        ),
+      };
+    });
+  };
+
+  const handleResetCardTasks = () => {
+    if (!activeCardId) return;
+    updateActiveProfile((profile) => {
+      const card = profile.studyCards.find((c) => c.id === activeCardId);
+      if (!card) return profile;
+      const archived = mergeArchivedItems(profile, card, card.tasks, [], true);
+      return {
+        ...profile,
+        ...archived,
+        studyCards: profile.studyCards.map((c) =>
+          c.id === activeCardId
+            ? {
+                ...c,
+                tasks: c.tasks.map((t) => ({
+                  ...t,
+                  completed: false,
+                  completedAt: undefined,
+                  subtasks: t.subtasks.map((s) => ({ ...s, completed: false })),
+                })),
+              }
+            : c
+        ),
+      };
+    });
+    playCueSound('goal_tick');
+    setCompanionCaption('Saved completed checks to History and reset the checklist for a fresh run.');
+  };
+
+  const handleFinishTemporaryCard = () => {
+    if (!activeCardId) return;
+    const cardTitle = activeCard?.title ?? 'Temporary session';
+    updateActiveProfile((profile) => {
+      const card = profile.studyCards.find((c) => c.id === activeCardId);
+      if (!card) return profile;
+      const archived = mergeArchivedItems(profile, card, card.tasks, card.sessionLogs);
+      return {
+        ...profile,
+        ...archived,
+        studyCards: profile.studyCards.filter((c) => c.id !== activeCardId),
+      };
+    });
+    setActiveCardId(null);
+    setActiveView('hub');
+    setIsFocusRunning(false);
+    setIsBreakRunning(false);
+    setIsCheckInRunning(false);
+    focusEndAtRef.current = null;
+    breakEndAtRef.current = null;
+    nextAlertAtRef.current = null;
+    saveTimerSnapshot(null);
+    playCueSound('goal_tick');
+    setCompanionCaption(`Archived "${cardTitle}" to History and cleared it from your workspace.`);
   };
 
   // Multi-playlist & per-playlist trim handlers scoped to active Study Card
@@ -3087,6 +3265,9 @@ export default function App() {
         !cardId || c.id === cardId
           ? { ...c, sessionLogs: c.sessionLogs.filter((l) => l.id !== logId) }
           : c
+      ),
+      archivedSessionLogs: (profile.archivedSessionLogs ?? []).filter(
+        (l) => l.id !== logId
       ),
     }));
   };
@@ -3404,16 +3585,6 @@ export default function App() {
     handleUpdateGoals,
   ]);
 
-  const handleUpdateChecklistTables = useCallback(
-    (updater: (prev: ChecklistTableRecord[]) => ChecklistTableRecord[]) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        checklistTables: updater(profile.checklistTables ?? []),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
   const handleUpdateDailyPlan = useCallback(
     (updater: (prev: DailyPlanRecord) => DailyPlanRecord) => {
       updateActiveProfile((profile) => ({
@@ -3442,312 +3613,6 @@ export default function App() {
       }));
     },
     [updateActiveProfile]
-  );
-
-  const handleUpdateGamification = useCallback(
-    (updater: (prev: GamificationStats) => GamificationStats) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        gamification: updater(profile.gamification ?? DEFAULT_GAMIFICATION_STATS),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
-  const handleUpdateActiveDayLog = useCallback(
-    (updater: (prev: DayLogEntry) => DayLogEntry) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        activeDayLog: updater(profile.activeDayLog ?? createDefaultDayLog()),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
-  const handleUpdateCustomDateLogs = useCallback(
-    (updater: (prev: CustomDateLogSheet[]) => CustomDateLogSheet[]) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        customDateLogs: updater(profile.customDateLogs ?? []),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
-  const handleUpdateDateRangeLogs = useCallback(
-    (updater: (prev: DateRangeLogSheet[]) => DateRangeLogSheet[]) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        dateRangeLogs: updater(profile.dateRangeLogs ?? []),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
-  const handleArchiveDayLog = useCallback(
-    (snapshot: DayLogEntry, resetAfterArchive: boolean) => {
-      const archivedEntry: DayLogEntry = {
-        ...snapshot,
-        id: resetAfterArchive ? snapshot.id : makeId('dlog'),
-        archivedAt: Date.now(),
-      };
-      updateActiveProfile((profile) => ({
-        ...profile,
-        dayLogHistory: [archivedEntry, ...(profile.dayLogHistory ?? [])].slice(0, 90),
-        activeDayLog: resetAfterArchive
-          ? createDefaultDayLog()
-          : profile.activeDayLog ?? createDefaultDayLog(),
-      }));
-      playCueSound('goal_tick');
-    },
-    [updateActiveProfile]
-  );
-
-  const handleDeleteDayLog = useCallback(
-    (dayLogId: string) => {
-      updateActiveProfile((profile) => ({
-        ...profile,
-        dayLogHistory: (profile.dayLogHistory ?? []).filter((d) => d.id !== dayLogId),
-      }));
-    },
-    [updateActiveProfile]
-  );
-
-  const handleUpdateCycleLog = useCallback(
-    (dateKey: string, updater: (prev: CycleDayLog) => CycleDayLog) => {
-      updateActiveProfile((profile) => {
-        const existingMap = profile.cycleLogs ?? {};
-        const prevLog: CycleDayLog = existingMap[dateKey] ?? {
-          dateKey,
-          flow: 'none',
-          symptoms: [],
-          note: '',
-          updatedAt: Date.now(),
-        };
-        return {
-          ...profile,
-          cycleLogs: {
-            ...existingMap,
-            [dateKey]: updater(prevLog),
-          },
-        };
-      });
-    },
-    [updateActiveProfile]
-  );
-
-  const handleQuickStartPeriodGoal = useCallback(() => {
-    const todayIso = toLocalDateKey(Date.now());
-    const periodDays = 6;
-    const totalDays = 28;
-    const steps: GoalStep[] = Array.from({ length: totalDays }, (_, idx) => {
-      const stepNum = idx + 1;
-      const base = new Date(`${todayIso}T00:00:00`);
-      base.setDate(base.getDate() + idx);
-      const y = base.getFullYear();
-      const m = String(base.getMonth() + 1).padStart(2, '0');
-      const d = String(base.getDate()).padStart(2, '0');
-      const dateLabel = `${y}-${m}-${d}`;
-      return {
-        stepNumber: stepNum,
-        dateLabel,
-        monthKey: dateLabel.slice(0, 7),
-        phase: computeCyclePhaseForDay(stepNum, totalDays, periodDays),
-        priorities: [
-          {
-            id: makeId('pri'),
-            kind: 'priority',
-            text: '',
-            status: 'empty',
-          },
-        ],
-        todos: [
-          { id: makeId('todo'), kind: 'todo', text: '', status: 'empty' },
-          { id: makeId('todo'), kind: 'todo', text: '', status: 'empty' },
-          { id: makeId('todo'), kind: 'todo', text: '', status: 'empty' },
-        ],
-        taskText: '',
-        status: 'empty',
-        carryovers: [],
-      };
-    });
-
-    const now = Date.now();
-    const newGoal: GoalPlan = {
-      id: makeId('goal'),
-      title: 'My Cycle Tracker',
-      cadence: 'phase',
-      unit: 'phase_days',
-      totalSteps: totalDays,
-      startDate: todayIso,
-      endDate: steps[steps.length - 1]?.dateLabel,
-      phaseConfig: {
-        cycleDates: [todayIso],
-        periodLengthDays: periodDays,
-        averageCycleDays: totalDays,
-        dataMode: '1month',
-      },
-      accent: 'rose',
-      steps,
-      trailingCarryovers: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    handleUpdateGoals((prev) => [newGoal, ...prev]);
-    playCueSound('goal_tick');
-    setActiveView('goals');
-  }, [handleUpdateGoals]);
-
-  const unfinishedImportCount = useMemo(() => {
-    if (activeDailyPlan.dismissedImportBanner) return 0;
-    let count = 0;
-    for (const day of dailyHistory) {
-      count += day.priorities.filter(
-        (p) => p.text.trim() && (p.status === 'pending' || p.status === 'missed')
-      ).length;
-      count += day.todos.filter(
-        (t) => t.text.trim() && (t.status === 'pending' || t.status === 'missed')
-      ).length;
-    }
-    return count;
-  }, [activeDailyPlan.dismissedImportBanner, dailyHistory]);
-
-  const handleWidgetTickDailyEntry = useCallback(
-    (kind: 'priority' | 'todo', entryId: string) => {
-      const list = kind === 'priority' ? activeDailyPlan.priorities : activeDailyPlan.todos;
-      const target = list.find((e) => e.id === entryId);
-      if (!target || !target.text.trim()) return;
-      const wasDone = target.status === 'done';
-      const nextStatus = wasDone ? 'pending' : 'done';
-      const completedAt = wasDone ? undefined : Date.now();
-
-      handleUpdateDailyPlan((prev) => {
-        const listKey = kind === 'priority' ? 'priorities' : 'todos';
-        return {
-          ...prev,
-          updatedAt: Date.now(),
-          [listKey]: prev[listKey].map((item) =>
-            item.id === entryId
-              ? {
-                  ...item,
-                  status: nextStatus,
-                  completedAt,
-                  missedAt: undefined,
-                }
-              : item
-          ),
-        };
-      });
-
-      const syncedIds = activeDailyPlan.syncedGoalIds ?? [];
-      if (activeDailyPlan.autoSyncGoals !== false && syncedIds.length > 0 && target.syncKey) {
-        const listKey = kind === 'priority' ? 'priorities' : 'todos';
-        handleUpdateGoals((prevGoals) =>
-          prevGoals.map((goal) => {
-            if (!syncedIds.includes(goal.id)) return goal;
-            const stepIdx = resolveMatchingStepIndexForDate(goal, activeDailyPlan.dateKey);
-            if (stepIdx === -1) return goal;
-            return {
-              ...goal,
-              updatedAt: Date.now(),
-              steps: goal.steps.map((step, sIdx) => {
-                if (sIdx !== stepIdx) return step;
-                return {
-                  ...step,
-                  [listKey]: (step[listKey] ?? []).map((item) =>
-                    item.syncKey === target.syncKey ||
-                    `goal:${goal.id}:s${step.stepNumber}:${kind === 'priority' ? 'pri' : 'todo'}:${item.id}` ===
-                      target.syncKey
-                      ? { ...item, status: nextStatus, completedAt, missedAt: undefined }
-                      : item
-                  ),
-                };
-              }),
-            };
-          })
-        );
-      }
-
-      if (!wasDone) {
-        handleUpdateGamification((prev) => {
-          const res = applyGoalCompletionReward(prev, kind === 'priority' ? 55 : 35, false);
-          playCueSound(res.leveledUpTo ? 'goal_levelup' : 'goal_tick');
-          return res.nextStats;
-        });
-      }
-    },
-    [
-      activeDailyPlan.autoSyncGoals,
-      activeDailyPlan.dateKey,
-      activeDailyPlan.priorities,
-      activeDailyPlan.syncedGoalIds,
-      activeDailyPlan.todos,
-      handleUpdateDailyPlan,
-      handleUpdateGamification,
-      handleUpdateGoals,
-    ]
-  );
-
-  const handleWidgetMissDailyEntry = useCallback(
-    (kind: 'priority' | 'todo', entryId: string) => {
-      const list = kind === 'priority' ? activeDailyPlan.priorities : activeDailyPlan.todos;
-      const target = list.find((e) => e.id === entryId);
-      const missedAt = Date.now();
-      handleUpdateDailyPlan((prev) => {
-        const listKey = kind === 'priority' ? 'priorities' : 'todos';
-        return {
-          ...prev,
-          updatedAt: missedAt,
-          [listKey]: prev[listKey].map((item) =>
-            item.id === entryId ? { ...item, status: 'missed', missedAt } : item
-          ),
-        };
-      });
-
-      const syncedIds = activeDailyPlan.syncedGoalIds ?? [];
-      if (
-        target?.syncKey &&
-        activeDailyPlan.autoSyncGoals !== false &&
-        syncedIds.length > 0
-      ) {
-        const listKey = kind === 'priority' ? 'priorities' : 'todos';
-        handleUpdateGoals((prevGoals) =>
-          prevGoals.map((goal) => {
-            if (!syncedIds.includes(goal.id)) return goal;
-            const stepIdx = resolveMatchingStepIndexForDate(goal, activeDailyPlan.dateKey);
-            if (stepIdx === -1) return goal;
-            return {
-              ...goal,
-              updatedAt: missedAt,
-              steps: goal.steps.map((step, sIdx) => {
-                if (sIdx !== stepIdx) return step;
-                return {
-                  ...step,
-                  [listKey]: (step[listKey] ?? []).map((item) =>
-                    item.syncKey === target.syncKey ||
-                    `goal:${goal.id}:s${step.stepNumber}:${kind === 'priority' ? 'pri' : 'todo'}:${item.id}` ===
-                      target.syncKey
-                      ? { ...item, status: 'missed', missedAt }
-                      : item
-                  ),
-                };
-              }),
-            };
-          })
-        );
-      }
-      playCueSound('goal_carryover');
-    },
-    [
-      activeDailyPlan.autoSyncGoals,
-      activeDailyPlan.dateKey,
-      activeDailyPlan.priorities,
-      activeDailyPlan.syncedGoalIds,
-      activeDailyPlan.todos,
-      handleUpdateDailyPlan,
-      handleUpdateGoals,
-    ]
   );
 
   const activeSprintPhase: SprintPhase = isBreakRunning ? 'break' : 'work';
@@ -3998,6 +3863,9 @@ export default function App() {
                 onDeleteSubtask={handleDeleteSubtask}
                 onBreakDownTask={handleBreakDownTask}
                 onClearCompleted={handleClearCompleted}
+                isTemporary={Boolean(activeCard.isTemporary)}
+                onResetCompletedChecks={handleResetCardTasks}
+                onFinishTemporarySession={handleFinishTemporaryCard}
               />
             ) : (
               <VideoPlaylistPanel
@@ -4033,16 +3901,12 @@ export default function App() {
           activeDailyPlan={activeDailyPlan}
           dailyHistory={dailyHistory}
           scheduledDailyPlans={scheduledDailyPlans}
-          gamification={gamification}
-          cycleLogs={cycleLogs}
           initialSelectedGoalId={selectedGoalForJump}
           onUpdateGoals={handleUpdateGoals}
           onUpdateDailyPlan={handleUpdateDailyPlan}
           onUpdateDailyHistory={handleUpdateDailyHistory}
           onUpdateScheduledDailyPlans={handleUpdateScheduledDailyPlans}
-          onUpdateGamification={handleUpdateGamification}
-          onUpdateCycleLog={handleUpdateCycleLog}
-          onOpenDayLogTab={() => setActiveView('daylog')}
+          onOpenPrintablesTab={() => setActiveView('printables')}
           onOpenConnectedTab={() => setActiveView('connected')}
         />
       ) : activeView === 'connected' ? (
@@ -4068,63 +3932,26 @@ export default function App() {
           onOpenAccountModal={() => setIsProfileModalOpen(true)}
           onConnectGoogleFirebase={handleGoogleFirebaseSignIn}
         />
-      ) : activeView === 'checklists' ? (
-        <ChecklistTableSection
-          tables={checklistTables}
-          onUpdateTables={handleUpdateChecklistTables}
-          onCellTickedReward={() => {
-            const res = applyGoalCompletionReward(gamification, 25, false);
-            handleUpdateGamification((prev) =>
-              applyGoalCompletionReward(prev, 25, false).nextStats
-            );
-            playCueSound(res.leveledUpTo ? 'goal_levelup' : 'goal_tick');
-          }}
-        />
-      ) : activeView === 'daylog' ? (
-        <DayLogView
-          activeDayLog={activeDayLog}
-          dayLogHistory={dayLogHistory}
-          customDateLogs={customDateLogs}
-          dateRangeLogs={dateRangeLogs}
-          goals={goals}
-          cycleLogs={cycleLogs}
-          onUpdateActiveDayLog={handleUpdateActiveDayLog}
-          onUpdateCustomDateLogs={handleUpdateCustomDateLogs}
-          onUpdateDateRangeLogs={handleUpdateDateRangeLogs}
-          onArchiveDayLog={handleArchiveDayLog}
-          onUpdateCycleLog={handleUpdateCycleLog}
-          onQuickStartPeriodGoal={handleQuickStartPeriodGoal}
-          onOpenHistoryTab={() => setActiveView('history')}
-          onOpenGoalsTab={() => setActiveView('goals')}
+      ) : activeView === 'printables' ? (
+        <PrintableStudioView
+          activeDailyPlan={activeDailyPlan}
+          activeCard={activeCard}
         />
       ) : (
         <HistoryDashboardView
           profileName={profileName}
           cards={studyCards}
+          archivedCompletedTasks={activeProfile?.archivedCompletedTasks ?? []}
+          archivedSessionLogs={activeProfile?.archivedSessionLogs ?? []}
           goals={goals}
-          checklistTables={checklistTables}
           activeDailyPlan={activeDailyPlan}
           dailyHistory={dailyHistory}
-          dayLogHistory={dayLogHistory}
-          cycleLogs={cycleLogs}
           hasActiveCard={Boolean(activeCard)}
           onDeleteLog={handleDeleteLog}
-          onDeleteDayLog={handleDeleteDayLog}
           onBackToHub={() => setActiveView('hub')}
           onBackToWorkspace={() => setActiveView(activeCard ? 'workspace' : 'hub')}
           onOpenGoalsTab={() => setActiveView('goals')}
-          onOpenChecklistsTab={() => setActiveView('checklists')}
-          onOpenDayLogTab={() => setActiveView('daylog')}
-        />
-      )}
-
-      {(activeView === 'hub' || activeView === 'history') && (
-        <DailyGoalFloatingWidget
-          activeDailyPlan={activeDailyPlan}
-          unfinishedImportCount={unfinishedImportCount}
-          onTickEntry={handleWidgetTickDailyEntry}
-          onMissEntry={handleWidgetMissDailyEntry}
-          onOpenGoalsTab={() => setActiveView('goals')}
+          onOpenPrintablesTab={() => setActiveView('printables')}
         />
       )}
 

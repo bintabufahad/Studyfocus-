@@ -1,5 +1,6 @@
 import type {
   ActiveTimerSnapshot,
+  ArchivedCompletedTask,
   ChecklistColumn,
   ChecklistRow,
   ChecklistTableRecord,
@@ -57,7 +58,8 @@ export const DEFAULT_TIMER_SETTINGS: TimerSettings = {
 export function createStudyCard(
   title: string,
   accent: StudySessionCard['accent'] = 'amber',
-  timerSettings: TimerSettings = DEFAULT_TIMER_SETTINGS
+  timerSettings: TimerSettings = DEFAULT_TIMER_SETTINGS,
+  isTemporary = false
 ): StudySessionCard {
   const now = Date.now();
   const defaultPlaylist: VideoPlaylistGroup = {
@@ -84,6 +86,7 @@ export function createStudyCard(
     activePlaylistId: defaultPlaylist.id,
     timerSettings: { ...timerSettings },
     sessionLogs: [],
+    ...(isTemporary ? { isTemporary: true } : {}),
   };
 }
 
@@ -1164,6 +1167,66 @@ function normalizePlaylistsForCard(c: StudySessionCard): {
   };
 }
 
+export function normalizeArchivedCompletedTasks(raw: unknown): ArchivedCompletedTask[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ArchivedCompletedTask[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Partial<ArchivedCompletedTask>;
+    if (typeof t.id !== 'string' || !t.id || typeof t.title !== 'string' || !t.title.trim()) {
+      continue;
+    }
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    out.push({
+      id: t.id,
+      title: t.title.trim(),
+      ...(typeof t.cardId === 'string' && t.cardId ? { cardId: t.cardId } : {}),
+      cardTitle:
+        typeof t.cardTitle === 'string' && t.cardTitle.trim() ? t.cardTitle.trim() : 'Session',
+      completedAt: typeof t.completedAt === 'number' ? t.completedAt : Date.now(),
+      ...(typeof t.createdAt === 'number' ? { createdAt: t.createdAt } : {}),
+      ...(typeof t.subtaskCount === 'number' ? { subtaskCount: t.subtaskCount } : {}),
+    });
+  }
+  out.sort((a, b) => b.completedAt - a.completedAt);
+  return out.slice(0, 500);
+}
+
+export function normalizeArchivedSessionLogs(raw: unknown): SessionLog[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SessionLog[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const l = item as Partial<SessionLog>;
+    if (typeof l.id !== 'string' || !l.id) continue;
+    if (seen.has(l.id)) continue;
+    seen.add(l.id);
+    out.push({
+      id: l.id,
+      ...(typeof l.sessionCardId === 'string' ? { sessionCardId: l.sessionCardId } : {}),
+      ...(typeof l.sessionCardTitle === 'string'
+        ? { sessionCardTitle: l.sessionCardTitle }
+        : {}),
+      startedAt: typeof l.startedAt === 'number' ? l.startedAt : Date.now(),
+      endedAt: typeof l.endedAt === 'number' ? l.endedAt : Date.now(),
+      durationSeconds: typeof l.durationSeconds === 'number' ? l.durationSeconds : 0,
+      phase: l.phase === 'break' ? 'break' : 'work',
+      completedTasksCount:
+        typeof l.completedTasksCount === 'number' ? l.completedTasksCount : 0,
+      completedTaskTitles: Array.isArray(l.completedTaskTitles)
+        ? l.completedTaskTitles.filter((x): x is string => typeof x === 'string')
+        : [],
+      note: typeof l.note === 'string' ? l.note : 'Focus session',
+      hasVideo: Boolean(l.hasVideo),
+    });
+  }
+  out.sort((a, b) => b.endedAt - a.endedAt);
+  return out.slice(0, 300);
+}
+
 export function normalizeStudyCards(rawCards: unknown[]): StudySessionCard[] {
   if (!Array.isArray(rawCards)) return [];
   return rawCards
@@ -1187,6 +1250,7 @@ export function normalizeStudyCards(rawCards: unknown[]): StudySessionCard[] {
         sessionLogs: Array.isArray(c.sessionLogs)
           ? c.sessionLogs.map((l) => ({ ...l, videoUrl: undefined }))
           : [],
+        ...(c.isTemporary ? { isTemporary: true } : {}),
       };
     });
 }
@@ -1254,6 +1318,8 @@ export function migrateProfile(raw: UserProfile): UserProfile {
     scheduledDailyPlans: hydrated.scheduledDailyPlans,
     gamification: normalizeGamification(raw.gamification),
     connectedApps: normalizeConnectedApps(raw.connectedApps),
+    archivedCompletedTasks: normalizeArchivedCompletedTasks(raw.archivedCompletedTasks),
+    archivedSessionLogs: normalizeArchivedSessionLogs(raw.archivedSessionLogs),
     isCloudAccount: Boolean(raw.isCloudAccount),
   };
 }
@@ -1336,6 +1402,8 @@ export function saveProfiles(profiles: UserProfile[]): void {
       scheduledDailyPlans: p.scheduledDailyPlans ?? {},
       gamification: p.gamification ?? DEFAULT_GAMIFICATION_STATS,
       ...(p.connectedApps ? { connectedApps: p.connectedApps } : {}),
+      archivedCompletedTasks: p.archivedCompletedTasks ?? [],
+      archivedSessionLogs: p.archivedSessionLogs ?? [],
     }));
     localStorage.setItem(PROFILES_KEY, JSON.stringify(serializable));
   } catch {
@@ -1407,6 +1475,8 @@ export interface ServerAccountResponse {
     scheduledDailyPlans?: Record<string, DailyPlanRecord>;
     gamification?: GamificationStats;
     connectedApps?: ConnectedAppSettings;
+    archivedCompletedTasks?: ArchivedCompletedTask[];
+    archivedSessionLogs?: SessionLog[];
   };
 }
 
@@ -1418,6 +1488,8 @@ export interface DaySyncExtras {
   cycleLogs?: Record<string, CycleDayLog>;
   scheduledDailyPlans?: Record<string, DailyPlanRecord>;
   connectedApps?: ConnectedAppSettings;
+  archivedCompletedTasks?: ArchivedCompletedTask[];
+  archivedSessionLogs?: SessionLog[];
 }
 
 function normalizeServerAccount(rawAccount: ServerAccountResponse['account']): ServerAccountResponse['account'] {
@@ -1446,6 +1518,8 @@ function normalizeServerAccount(rawAccount: ServerAccountResponse['account']): S
     scheduledDailyPlans: hydrated.scheduledDailyPlans,
     gamification: normalizeGamification(rawAccount.gamification),
     connectedApps: normalizeConnectedApps(rawAccount.connectedApps),
+    archivedCompletedTasks: normalizeArchivedCompletedTasks(rawAccount.archivedCompletedTasks),
+    archivedSessionLogs: normalizeArchivedSessionLogs(rawAccount.archivedSessionLogs),
   };
 }
 
@@ -1493,6 +1567,12 @@ export async function registerAccount(
         ? { scheduledDailyPlans: daySync.scheduledDailyPlans }
         : {}),
       ...(daySync?.connectedApps ? { connectedApps: daySync.connectedApps } : {}),
+      ...(daySync?.archivedCompletedTasks
+        ? { archivedCompletedTasks: daySync.archivedCompletedTasks }
+        : {}),
+      ...(daySync?.archivedSessionLogs
+        ? { archivedSessionLogs: daySync.archivedSessionLogs }
+        : {}),
       activeDailyPlan,
       dailyHistory,
       gamification,
@@ -1747,6 +1827,12 @@ export async function syncAccountCards(
           : {}),
         ...(daySync?.connectedApps !== undefined
           ? { connectedApps: daySync.connectedApps }
+          : {}),
+        ...(daySync?.archivedCompletedTasks !== undefined
+          ? { archivedCompletedTasks: daySync.archivedCompletedTasks }
+          : {}),
+        ...(daySync?.archivedSessionLogs !== undefined
+          ? { archivedSessionLogs: daySync.archivedSessionLogs }
           : {}),
         ...(gamification !== undefined ? { gamification } : {}),
         ...(activeDailyPlan !== undefined ? { activeDailyPlan } : {}),

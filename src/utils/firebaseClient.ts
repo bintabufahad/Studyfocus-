@@ -315,6 +315,14 @@ export async function loadFirebaseUserWorkspace(
       if (payload.gamification && typeof payload.gamification === 'object') {
         patch.gamification = payload.gamification as UserProfile['gamification'];
       }
+      if (Array.isArray(payload.archivedCompletedTasks)) {
+        patch.archivedCompletedTasks =
+          payload.archivedCompletedTasks as UserProfile['archivedCompletedTasks'];
+      }
+      if (Array.isArray(payload.archivedSessionLogs)) {
+        patch.archivedSessionLogs =
+          payload.archivedSessionLogs as UserProfile['archivedSessionLogs'];
+      }
     } else if (sectionId === 'dayLogs') {
       if (payload.activeDayLog && typeof payload.activeDayLog === 'object') {
         patch.activeDayLog = payload.activeDayLog as UserProfile['activeDayLog'];
@@ -405,6 +413,8 @@ export async function saveFirebaseUserWorkspace(
       studyCards: sanitizeStudyCardsForSync(profile.studyCards),
       checklistTables: profile.checklistTables ?? [],
       gamification: profile.gamification ?? {},
+      archivedCompletedTasks: profile.archivedCompletedTasks ?? [],
+      archivedSessionLogs: profile.archivedSessionLogs ?? [],
     }),
     dayLogs: stripUndefinedDeep({
       activeDayLog: profile.activeDayLog

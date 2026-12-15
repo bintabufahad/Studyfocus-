@@ -109,6 +109,17 @@ export interface StudySessionCard {
   activePlaylistId?: string | null;
   timerSettings: TimerSettings;
   sessionLogs: SessionLog[];
+  isTemporary?: boolean;
+}
+
+export interface ArchivedCompletedTask {
+  id: string;
+  title: string;
+  cardId?: string;
+  cardTitle: string;
+  completedAt: number;
+  createdAt?: number;
+  subtaskCount?: number;
 }
 
 export type GoalCadence = 'daily' | 'custom' | 'week' | 'month' | 'phase';
@@ -359,6 +370,8 @@ export interface UserProfile {
   scheduledDailyPlans?: Record<string, DailyPlanRecord>;
   gamification?: GamificationStats;
   connectedApps?: ConnectedAppSettings;
+  archivedCompletedTasks?: ArchivedCompletedTask[];
+  archivedSessionLogs?: SessionLog[];
   isCloudAccount?: boolean;
   // Legacy fallback fields kept optional for smooth migration
   timerSettings?: TimerSettings;
@@ -406,7 +419,6 @@ export type AppView =
   | 'workspace'
   | 'goals'
   | 'connected'
-  | 'checklists'
-  | 'daylog'
+  | 'printables'
   | 'history';
 

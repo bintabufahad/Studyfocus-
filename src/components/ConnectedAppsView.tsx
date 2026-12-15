@@ -374,16 +374,16 @@ const db = getFirestore(app, "${FIREBASE_PUBLIC_CONFIG.firestoreDatabaseId}");
   };
 
   return (
-    <main className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 flex-col gap-5 px-4 pb-10 pt-2 sm:px-6 lg:px-8">
+    <main className="relative z-10 mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-3 pb-10 pt-2 sm:gap-5 sm:px-6 lg:px-8">
       {/* Hero Header */}
-      <section className="glass-panel rounded-2xl p-5 sm:p-6">
-        <div className="flex flex-wrap items-start justify-between gap-4">
+      <section className="glass-panel rounded-2xl p-4 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-cyan-200/85">
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-cyan-200/85 sm:text-xs">
               <Link2 className="h-3.5 w-3.5 text-cyan-300" />
               <span>Central Productivity Command Hub · {profileName}</span>
             </div>
-            <h1 className="font-display mt-1 text-xl font-semibold text-slate-100 sm:text-2xl">
+            <h1 className="font-display mt-1 text-lg font-semibold text-slate-100 sm:text-2xl">
               Connected Apps &amp; Month/Year Goal Radar
             </h1>
             <p className="mt-1 max-w-3xl text-xs leading-relaxed text-slate-300/85 sm:text-sm">

@@ -32,6 +32,9 @@ interface TodoPanelProps {
   onDeleteSubtask: (taskId: string, subtaskId: string) => void;
   onBreakDownTask: (taskId: string) => void;
   onClearCompleted: () => void;
+  isTemporary?: boolean;
+  onResetCompletedChecks?: () => void;
+  onFinishTemporarySession?: () => void;
 }
 
 export function TodoPanel({
@@ -50,6 +53,9 @@ export function TodoPanel({
   onDeleteSubtask,
   onBreakDownTask,
   onClearCompleted,
+  isTemporary,
+  onResetCompletedChecks,
+  onFinishTemporarySession,
 }: TodoPanelProps) {
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
@@ -97,44 +103,67 @@ export function TodoPanel({
       className="glass-panel flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl"
     >
       {/* Header & Progress */}
-      <div className="shrink-0 border-b border-cyan-200/[0.08] px-5 py-3.5">
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <h1 className="font-display text-lg font-semibold text-slate-100">
+      <div className="shrink-0 border-b border-cyan-200/[0.08] px-3.5 py-3 sm:px-5 sm:py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
+          <div className="min-w-0">
+            <h1 className="font-display text-sm font-semibold text-slate-100 sm:text-lg">
               Live Focus Plan
+              {isTemporary && (
+                <span className="ml-2 text-xs font-normal text-amber-200">· Temporary</span>
+              )}
             </h1>
-            <p className="text-xs text-slate-400">
-              Speak with Sora or add tasks directly below — split any task into tiny micro-steps
+            <p className="text-[11px] text-slate-400 sm:text-xs">
+              Reset checks daily for recurring lists — completed items stay safely in History
             </p>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0 sm:gap-3.5">
             <div className="text-right">
-              <span className="font-mono-tabular bg-gradient-to-r from-cyan-200 to-amber-200 bg-clip-text text-base font-semibold text-transparent">
+              <span className="font-mono-tabular bg-gradient-to-r from-cyan-200 to-amber-200 bg-clip-text text-sm font-semibold text-transparent sm:text-base">
                 {completedMainCount}/{tasks.length}
               </span>
-              <span className="ml-1.5 text-xs text-slate-400">done</span>
+              <span className="ml-1 text-[11px] text-slate-400 sm:text-xs">done</span>
             </div>
+            {(completedMainCount > 0 || tasks.some((t) => t.subtasks.some((s) => s.completed))) &&
+              onResetCompletedChecks && (
+                <button
+                  type="button"
+                  onClick={onResetCompletedChecks}
+                  title="Log today's finished checks to History and uncheck all boxes for a fresh day"
+                  className="cursor-pointer rounded-md border border-cyan-200/20 bg-cyan-400/[0.08] px-2 py-1 text-[11px] font-medium text-cyan-100 hover:border-cyan-300/45 whitespace-nowrap"
+                >
+                  Reset Checks
+                </button>
+              )}
             {completedMainCount > 0 && (
               <button
                 type="button"
                 onClick={onClearCompleted}
-                className="cursor-pointer text-xs font-medium text-slate-400 transition-colors hover:text-cyan-200 whitespace-nowrap"
+                className="cursor-pointer text-[11px] font-medium text-slate-400 transition-colors hover:text-cyan-200 whitespace-nowrap sm:text-xs"
               >
                 Clear done
+              </button>
+            )}
+            {isTemporary && onFinishTemporarySession && (
+              <button
+                type="button"
+                onClick={onFinishTemporarySession}
+                className="cursor-pointer rounded-md border border-amber-300/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-400/25 whitespace-nowrap"
+              >
+                Finish &amp; Archive
               </button>
             )}
           </div>
         </div>
 
-        <div className="mt-2.5 flex items-center gap-3">
-          <div className="h-2 flex-1 overflow-hidden rounded-full bg-cyan-200/[0.08]">
+        <div className="mt-2 flex items-center gap-2.5 sm:mt-2.5 sm:gap-3">
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-cyan-200/[0.08] sm:h-2">
             <div
               style={{ width: `${progressPct}%` }}
               className="bio-progress h-full rounded-full transition-all duration-300"
             />
           </div>
-          <span className="font-mono-tabular text-xs text-slate-400">
+          <span className="font-mono-tabular text-[11px] text-slate-400 sm:text-xs">
             {progressPct}%
           </span>
         </div>
@@ -143,35 +172,35 @@ export function TodoPanel({
       {/* Add Task Input */}
       <form
         onSubmit={handleAddMain}
-        className="flex shrink-0 items-center gap-2.5 border-b border-cyan-200/[0.08] px-5 py-3"
+        className="flex shrink-0 items-center gap-2 border-b border-cyan-200/[0.08] px-3.5 py-2.5 sm:gap-2.5 sm:px-5 sm:py-3"
       >
         <input
           type="text"
           value={newTaskTitle}
           onChange={(e) => setNewTaskTitle(e.target.value)}
-          placeholder="What are we tackling right now? Add a task..."
+          placeholder="Add a task (e.g. 2 Sunnah, 4 Fard, 2 Sunnah)..."
           aria-label="Add a main task"
-          className="bio-input min-w-0 flex-1 rounded-lg px-3.5 py-2 text-sm placeholder:text-slate-500"
+          className="bio-input min-w-0 flex-1 rounded-lg px-3 py-1.5 text-xs placeholder:text-slate-500 sm:px-3.5 sm:py-2 sm:text-sm"
         />
         <button
           type="submit"
           disabled={!newTaskTitle.trim()}
-          className="bio-btn-primary flex h-9 cursor-pointer items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+          className="bio-btn-primary flex h-8 cursor-pointer items-center gap-1 rounded-lg px-3 text-xs font-semibold transition-all disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0 sm:h-9 sm:px-4"
         >
-          <Plus className="h-4 w-4" />
-          Add Task
+          <Plus className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+          Add
         </button>
       </form>
 
       {/* Spacious Tasks List */}
-      <div className="quiet-scroll min-h-0 flex-1 divide-y divide-cyan-200/[0.07] overflow-y-auto px-5 py-2">
+      <div className="quiet-scroll min-h-0 flex-1 divide-y divide-cyan-200/[0.07] overflow-y-auto px-3.5 py-2 sm:px-5">
         {tasks.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center py-10 text-center">
-            <p className="font-display text-base font-medium text-slate-200">
+          <div className="flex h-full flex-col items-center justify-center py-8 text-center">
+            <p className="font-display text-sm font-medium text-slate-200 sm:text-base">
               Ready when you are
             </p>
-            <p className="mt-1.5 max-w-md text-sm leading-relaxed text-slate-400">
-              Type a task above or click <span className="text-cyan-300">Talk Live</span> to tell Sora what you want to finish today—she will organize your plan in real time.
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-400 sm:text-sm">
+              Type a task above or click <span className="text-cyan-300">Talk Live</span> to tell Sora what you want to finish today.
             </p>
           </div>
         ) : (
@@ -199,13 +228,13 @@ export function TodoPanel({
                     }
                     setDragIndex(null);
                   }}
-                  className={`py-3.5 transition-colors ${
+                  className={`py-2.5 transition-colors sm:py-3.5 ${
                     isFocus
-                      ? '-mx-5 bg-gradient-to-r from-cyan-400/[0.08] via-teal-400/[0.04] to-amber-400/[0.06] px-5'
+                      ? '-mx-3.5 bg-gradient-to-r from-cyan-400/[0.08] via-teal-400/[0.04] to-amber-400/[0.06] px-3.5 sm:-mx-5 sm:px-5'
                       : ''
                   }`}
                 >
-                  <div className="flex items-start gap-3">
+                  <div className="flex flex-wrap items-start gap-2.5 sm:flex-nowrap sm:gap-3">
                     <button
                       type="button"
                       aria-label="Drag to reorder"
@@ -281,7 +310,7 @@ export function TodoPanel({
                             <ChevronDown className="h-4 w-4 text-slate-500 shrink-0" />
                           )}
                           <span
-                            className={`text-sm font-medium leading-snug sm:text-base ${
+                            className={`text-xs font-medium leading-snug sm:text-sm ${
                               task.completed
                                 ? 'text-slate-500 line-through'
                                 : 'text-slate-100'
@@ -292,7 +321,7 @@ export function TodoPanel({
                         </button>
                       )}
 
-                      <div className="mt-1 flex flex-wrap items-center gap-2 pl-5 text-xs text-slate-500">
+                      <div className="mt-1 flex flex-wrap items-center gap-2 pl-5 text-[11px] text-slate-500 sm:text-xs">
                         {isFocus && (
                           <>
                             <span className="bg-gradient-to-r from-cyan-300 to-amber-200 bg-clip-text font-medium text-transparent">
@@ -313,7 +342,7 @@ export function TodoPanel({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex w-full items-center justify-end gap-1 pl-7 sm:w-auto sm:justify-start sm:pl-0 shrink-0">
                       <button
                         type="button"
                         onClick={() => {
@@ -322,7 +351,7 @@ export function TodoPanel({
                         }}
                         title="Edit task"
                         aria-label="Edit task"
-                        className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-200"
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-200 sm:h-8"
                       >
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
@@ -332,13 +361,13 @@ export function TodoPanel({
                         onClick={() => onSelectFocusTask(task.id)}
                         title="Pin as current focus"
                         aria-label="Pin as current focus"
-                        className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg transition-colors ${
+                        className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition-colors sm:h-8 sm:w-8 ${
                           isFocus
                             ? 'bio-glow-chip border'
                             : 'text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-200'
                         }`}
                       >
-                        <Crosshair className="h-4 w-4" />
+                        <Crosshair className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                       </button>
 
                       <button
@@ -347,10 +376,10 @@ export function TodoPanel({
                         disabled={isBreakingDown}
                         title="Break into smaller steps with Sora"
                         aria-label="Break into smaller steps"
-                        className="flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-200/15 bg-cyan-400/[0.04] px-2.5 text-xs text-slate-300 transition-colors hover:border-cyan-300/40 hover:text-cyan-100 disabled:opacity-50"
+                        className="flex h-7 cursor-pointer items-center gap-1 rounded-lg border border-cyan-200/15 bg-cyan-400/[0.04] px-2 text-[11px] text-slate-300 transition-colors hover:border-cyan-300/40 hover:text-cyan-100 disabled:opacity-50 sm:h-8 sm:px-2.5 sm:text-xs"
                       >
-                        <Split className="h-3.5 w-3.5" />
-                        <span>{isBreakingDown ? 'Splitting...' : 'Split Steps'}</span>
+                        <Split className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+                        <span>{isBreakingDown ? 'Splitting...' : 'Split'}</span>
                       </button>
 
                       <button
@@ -358,7 +387,7 @@ export function TodoPanel({
                         disabled={idx === 0}
                         onClick={() => onReorderTask(idx, idx - 1)}
                         aria-label="Move task up"
-                        className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-100 disabled:opacity-25"
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-100 disabled:opacity-25 sm:h-8"
                       >
                         <ArrowUp className="h-3.5 w-3.5" />
                       </button>
@@ -368,7 +397,7 @@ export function TodoPanel({
                         disabled={idx === tasks.length - 1}
                         onClick={() => onReorderTask(idx, idx + 1)}
                         aria-label="Move task down"
-                        className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-100 disabled:opacity-25"
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-cyan-400/10 hover:text-cyan-100 disabled:opacity-25 sm:h-8"
                       >
                         <ArrowDown className="h-3.5 w-3.5" />
                       </button>
@@ -377,7 +406,7 @@ export function TodoPanel({
                         type="button"
                         onClick={() => onDeleteTask(task.id)}
                         aria-label="Delete task"
-                        className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-rose-500/15 hover:text-rose-300"
+                        className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-500 hover:bg-rose-500/15 hover:text-rose-300 sm:h-8"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

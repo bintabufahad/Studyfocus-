@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Award,
   BellRing,
   Calendar,
   Check,
@@ -13,44 +12,36 @@ import {
   CornerDownRight,
   Download,
   Edit3,
-  Flame,
   GripVertical,
-  HeartPulse,
   History,
   Layers,
   Link2,
-  PenTool,
   Plus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Save,
   Send,
-  Shield,
+  Share2,
   Sparkles,
   Sun,
-  Table2,
   Target,
   Trash2,
-  Trophy,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
 import type {
   ConnectedAppSource,
-  CycleDayLog,
-  CycleFlowLevel,
   DailyPlanRecord,
-  GamificationStats,
   GoalCadence,
   GoalCarryoverItem,
   GoalEffortLevel,
-  GoalPhaseKind,
   GoalPlan,
   GoalScopePlan,
   GoalStep,
   GoalTaskEntry,
   GoalUnit,
-  PhaseConfig,
   PriorityDeadline,
   StudySessionCard,
 } from '../types';
@@ -62,15 +53,7 @@ import {
 } from '../utils/connectedAppsSummary';
 import {
   addDaysToDateKey,
-  applyGoalCompletionReward,
-  BADGE_DEFS,
-  computeCyclePhaseForDay,
-  computeLevelInfo,
-  computePhaseDayBreakdown,
-  deriveCycleStatsFromLogs,
   formatIsoWithWeekday,
-  PHASE_META,
-  resolveActiveCycleContext,
   resolveStepDateIso,
 } from '../utils/goalRewards';
 import { playCueSound } from '../utils/soundCues';
@@ -79,7 +62,6 @@ import {
   resolveMatchingStepIndexForDate,
   toLocalDateKey,
 } from '../utils/profileStorage';
-import { FLOW_LEVEL_OPTIONS } from './DayLogView';
 import {
   computeDueTimestampForDeadline,
   formatPriorityDeadline,
@@ -93,8 +75,6 @@ interface GoalsViewProps {
   activeDailyPlan: DailyPlanRecord;
   dailyHistory: DailyPlanRecord[];
   scheduledDailyPlans: Record<string, DailyPlanRecord>;
-  gamification: GamificationStats;
-  cycleLogs: Record<string, CycleDayLog>;
   initialSelectedGoalId?: string | null;
   onUpdateGoals: (updater: (prev: GoalPlan[]) => GoalPlan[]) => void;
   onUpdateDailyPlan: (updater: (prev: DailyPlanRecord) => DailyPlanRecord) => void;
@@ -102,16 +82,8 @@ interface GoalsViewProps {
   onUpdateScheduledDailyPlans: (
     updater: (prev: Record<string, DailyPlanRecord>) => Record<string, DailyPlanRecord>
   ) => void;
-  onUpdateGamification: (updater: (prev: GamificationStats) => GamificationStats) => void;
-  onUpdateCycleLog: (dateKey: string, updater: (prev: CycleDayLog) => CycleDayLog) => void;
-  onOpenDayLogTab?: () => void;
+  onOpenPrintablesTab?: () => void;
   onOpenConnectedTab?: () => void;
-}
-
-interface FloatingEvent {
-  id: string;
-  label: string;
-  tone: 'cyan' | 'gold' | 'amber';
 }
 
 const ACCENT_OPTIONS: Array<{
@@ -266,51 +238,14 @@ function daysBetweenExclusive(startIso: string, endIso: string): number {
   return Math.round((e.getTime() - s.getTime()) / (1000 * 60 * 60 * 24));
 }
 
-function computeAverageCycleFromDates(
-  dates: string[],
-  fallback = 28
-): {
-  avgDays: number;
-  intervals: number[];
-  sortedDates: string[];
-} {
-  const valid = dates
-    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
-    .sort((a, b) => a.localeCompare(b));
-
-  const intervals: number[] = [];
-  for (let i = 1; i < valid.length; i++) {
-    const gap = daysBetweenExclusive(valid[i - 1], valid[i]);
-    if (gap >= 15 && gap <= 60) {
-      intervals.push(gap);
-    }
-  }
-
-  if (intervals.length === 0) {
-    return {
-      avgDays: Math.max(18, Math.min(45, fallback)),
-      intervals: [],
-      sortedDates: valid,
-    };
-  }
-
-  const sum = intervals.reduce((a, b) => a + b, 0);
-  return {
-    avgDays: Math.max(18, Math.min(45, Math.round(sum / intervals.length))),
-    intervals,
-    sortedDates: valid,
-  };
-}
-
 function createFreshStep(
   stepNumber: number,
-  options?: { dateLabel?: string; monthKey?: string; phase?: GoalPhaseKind }
+  options?: { dateLabel?: string; monthKey?: string }
 ): GoalStep {
   return {
     stepNumber,
     dateLabel: options?.dateLabel,
     monthKey: options?.monthKey,
-    phase: options?.phase,
     priorities: [makeEmptyEntry('priority')],
     todos: [makeEmptyEntry('todo'), makeEmptyEntry('todo'), makeEmptyEntry('todo')],
     taskText: '',
@@ -345,7 +280,6 @@ function buildGoalSteps(
   count: number,
   cadence: Exclude<GoalCadence, 'daily'>,
   startDate: string,
-  phaseConfig?: PhaseConfig,
   monthRange?: { startMonth: string; endMonth: string; useExactDays: boolean },
   assignWeekDates = false
 ): GoalStep[] {
@@ -353,34 +287,17 @@ function buildGoalSteps(
     return buildMonthSteps(monthRange.startMonth, monthRange.endMonth);
   }
 
-  const phaseAnchorStart =
-    cadence === 'phase' && phaseConfig?.cycleDates?.length
-      ? [...phaseConfig.cycleDates].sort((a, b) => a.localeCompare(b))[
-          phaseConfig.cycleDates.length - 1
-        ]
-      : startDate;
-
   const safeCount = Math.max(1, Math.min(366, Math.round(count)));
   return Array.from({ length: safeCount }, (_, idx) => {
     const stepNum = idx + 1;
-    let phase: GoalPhaseKind | undefined;
-    if (cadence === 'phase' && phaseConfig) {
-      phase = computeCyclePhaseForDay(
-        stepNum,
-        phaseConfig.averageCycleDays,
-        phaseConfig.periodLengthDays
-      );
-    }
     const dateLabel =
-      cadence === 'phase'
-        ? addDaysToIso(phaseAnchorStart, idx)
-        : cadence === 'custom' ||
-            (cadence === 'month' && monthRange?.useExactDays) ||
-            (cadence === 'week' && assignWeekDates)
-          ? addDaysToIso(startDate, idx)
-          : undefined;
+      cadence === 'custom' ||
+      (cadence === 'month' && monthRange?.useExactDays) ||
+      (cadence === 'week' && assignWeekDates)
+        ? addDaysToIso(startDate, idx)
+        : undefined;
     const monthKey = dateLabel ? dateLabel.slice(0, 7) : undefined;
-    return createFreshStep(stepNum, { dateLabel, monthKey, phase });
+    return createFreshStep(stepNum, { dateLabel, monthKey });
   });
 }
 
@@ -392,31 +309,8 @@ function computeChallengeDayProgress(
   totalSteps: number;
   remainingSteps: number;
   label: string;
-  phase?: GoalPhaseKind;
 } {
   const total = Math.max(1, goal.steps.length);
-
-  if (goal.cadence === 'phase' && goal.phaseConfig) {
-    const dates = [...goal.phaseConfig.cycleDates].sort((a, b) => a.localeCompare(b));
-    const latest = dates[dates.length - 1];
-    if (latest) {
-      const elapsed = Math.max(0, daysBetweenExclusive(latest, todayIso));
-      const cycleDay = (elapsed % goal.phaseConfig.averageCycleDays) + 1;
-      const clamped = Math.min(total, cycleDay);
-      const phase = computeCyclePhaseForDay(
-        clamped,
-        goal.phaseConfig.averageCycleDays,
-        goal.phaseConfig.periodLengthDays
-      );
-      return {
-        currentStepNumber: clamped,
-        totalSteps: total,
-        remainingSteps: Math.max(0, total - clamped),
-        label: `Cycle Day ${clamped} of ${total}`,
-        phase,
-      };
-    }
-  }
 
   // Check if today matches a specific dateLabel on any step
   const datedIdx = goal.steps.findIndex((s) => s.dateLabel === todayIso);
@@ -445,6 +339,198 @@ function computeChallengeDayProgress(
     remainingSteps: Math.max(0, total - currentNum),
     label: `${unitWord} ${currentNum} of ${total}`,
   };
+}
+
+interface StarterGoalPreset {
+  id: string;
+  label: string;
+  subtitle: string;
+  title: string;
+  cadence: Exclude<GoalCadence, 'daily'>;
+  unit: GoalUnit;
+  accent: StudySessionCard['accent'];
+  appSource: ConnectedAppSource;
+  effortLevel: GoalEffortLevel;
+  buildDayItems: () => Array<{ priority: string; todos: string[] }>;
+}
+
+const BAQARAH_SALAH_RANGES = [
+  'Surah Al-Baqarah · vv. 1–20',
+  'Surah Al-Baqarah · vv. 21–39',
+  'Surah Al-Baqarah · vv. 40–61',
+  'Surah Al-Baqarah · vv. 62–83',
+  'Surah Al-Baqarah · vv. 84–105',
+  'Surah Al-Baqarah · vv. 106–129',
+  'Surah Al-Baqarah · vv. 130–152',
+  'Surah Al-Baqarah · vv. 153–176',
+  'Surah Al-Baqarah · vv. 177–196',
+  'Surah Al-Baqarah · vv. 197–218',
+  'Surah Al-Baqarah · vv. 219–237',
+  'Surah Al-Baqarah · vv. 238–254',
+  'Surah Al-Baqarah · vv. 255–271 (Ayat al-Kursi)',
+  'Surah Al-Baqarah · vv. 272–286 (Last 2 Ayahs)',
+];
+
+const STARTER_GOAL_PRESETS: StarterGoalPreset[] = [
+  {
+    id: 'exercise-7d',
+    label: 'Daily Exercise (7 Days)',
+    subtitle: '20–25m daily workout + water & stretch',
+    title: 'Daily Exercise — 7 Days',
+    cadence: 'week',
+    unit: 'days',
+    accent: 'sky',
+    appSource: 'focuspair',
+    effortLevel: 'moderate',
+    buildDayItems: () => [
+      { priority: '20m Exercise (Warm-up + Brisk Walk)', todos: ['Drink 2 glasses of water', '5m cool-down stretch'] },
+      { priority: '20m Exercise (Core & Posture)', todos: ['Drink 2 glasses of water', '5m light mobility'] },
+      { priority: '25m Exercise (Cardio / Walk)', todos: ['Drink 2 glasses of water', 'Log effort after session'] },
+      { priority: '20m Exercise (Light Strength)', todos: ['Drink 2 glasses of water', '5m breathing & stretch'] },
+      { priority: '25m Exercise (Full Body Routine)', todos: ['Drink 2 glasses of water', '5m cool-down stretch'] },
+      { priority: '20m Exercise (Active Walk)', todos: ['Drink 2 glasses of water', 'Shoulder & back stretch'] },
+      { priority: '25m Exercise (Week Wrap-up Workout)', todos: ['Review week progress', '5m recovery stretch'] },
+    ],
+  },
+  {
+    id: 'baqarah-salah-14d',
+    label: 'Surah Baqarah in Salah (14 Parts)',
+    subtitle: 'Complete all 286 ayahs divided into Salah-sized parts',
+    title: 'Surah Al-Baqarah in Salah',
+    cadence: 'custom',
+    unit: 'days',
+    accent: 'emerald',
+    appSource: 'quran_mushaf',
+    effortLevel: 'moderate',
+    buildDayItems: () =>
+      BAQARAH_SALAH_RANGES.map((range) => ({
+        priority: range,
+        todos: [
+          'Read first half in Sunnah / Duha rak’ahs',
+          'Read second half in Maghrib / Isha / Qiyam',
+        ],
+      })),
+  },
+  {
+    id: 'study-30d',
+    label: '30-Day Study & Recall Sprint',
+    subtitle: 'Focused daily topic block + recall review',
+    title: '30-Day Study & Revision Sprint',
+    cadence: 'month',
+    unit: 'days',
+    accent: 'amber',
+    appSource: 'study_site',
+    effortLevel: 'moderate',
+    buildDayItems: () =>
+      Array.from({ length: 30 }, (_, idx) => ({
+        priority: `Day ${idx + 1} Core Study Block (45m)`,
+        todos: ['Write short summary notes', '5m active recall check'],
+      })),
+  },
+];
+
+interface SharedGoalPayload {
+  v: 1;
+  title: string;
+  cadence: GoalCadence;
+  unit: GoalUnit;
+  accent: StudySessionCard['accent'];
+  appSource?: ConnectedAppSource;
+  effortLevel?: GoalEffortLevel;
+  steps: Array<{
+    priorities: string[];
+    todos: string[];
+  }>;
+}
+
+function encodeShareableGoalCode(goal: GoalPlan): string {
+  const payload: SharedGoalPayload = {
+    v: 1,
+    title: goal.title,
+    cadence: goal.cadence,
+    unit: goal.unit,
+    accent: goal.accent,
+    appSource: goal.appSource,
+    effortLevel: goal.effortLevel,
+    steps: goal.steps.slice(0, 90).map((s) => ({
+      priorities: (s.priorities ?? []).map((p) => p.text.trim()).filter(Boolean),
+      todos: (s.todos ?? []).map((t) => t.text.trim()).filter(Boolean),
+    })),
+  };
+  const json = JSON.stringify(payload);
+  const b64 = window.btoa(unescape(encodeURIComponent(json)));
+  return `FOCUSPAIR-GOAL:${b64}`;
+}
+
+function decodeShareableGoalCode(raw: string, todayIso: string): GoalPlan | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const encoded = trimmed.startsWith('FOCUSPAIR-GOAL:')
+    ? trimmed.slice('FOCUSPAIR-GOAL:'.length).trim()
+    : trimmed;
+  try {
+    const json = decodeURIComponent(escape(window.atob(encoded)));
+    const parsed = JSON.parse(json) as Partial<SharedGoalPayload>;
+    if (!parsed || typeof parsed.title !== 'string' || !Array.isArray(parsed.steps) || parsed.steps.length === 0) {
+      return null;
+    }
+    const now = Date.now();
+    const safeSteps: GoalStep[] = parsed.steps.slice(0, 90).map((rawStep, idx) => {
+      const dateLabel = addDaysToDateKey(todayIso, idx);
+      const priTexts = Array.isArray(rawStep.priorities) ? rawStep.priorities.filter(Boolean) : [];
+      const todoTexts = Array.isArray(rawStep.todos) ? rawStep.todos.filter(Boolean) : [];
+      const priorities: GoalTaskEntry[] =
+        priTexts.length > 0
+          ? priTexts.map((text) => ({
+              id: makeId('pri'),
+              kind: 'priority',
+              text: String(text),
+              status: 'pending',
+            }))
+          : [makeEmptyEntry('priority')];
+      const todos: GoalTaskEntry[] = todoTexts.map((text) => ({
+        id: makeId('todo'),
+        kind: 'todo',
+        text: String(text),
+        status: 'pending',
+      }));
+      while (todos.length < 3) todos.push(makeEmptyEntry('todo'));
+      return {
+        stepNumber: idx + 1,
+        dateLabel,
+        monthKey: dateLabel.slice(0, 7),
+        priorities,
+        todos,
+        taskText: priorities[0]?.text ?? '',
+        status: 'pending',
+        carryovers: [],
+      };
+    });
+
+    const cadence: GoalCadence =
+      parsed.cadence === 'week' || parsed.cadence === 'month' || parsed.cadence === 'custom'
+        ? parsed.cadence
+        : 'custom';
+    const unit: GoalUnit = parsed.unit === 'weeks' ? 'weeks' : 'days';
+    return {
+      id: makeId('goal'),
+      title: parsed.title.trim() || 'Shared Friend Goal',
+      cadence,
+      unit,
+      totalSteps: safeSteps.length,
+      startDate: todayIso,
+      endDate: safeSteps[safeSteps.length - 1]?.dateLabel ?? todayIso,
+      accent: parsed.accent ?? 'sky',
+      appSource: parsed.appSource ?? 'focuspair',
+      effortLevel: parsed.effortLevel ?? 'moderate',
+      steps: safeSteps,
+      trailingCarryovers: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* ============================================================================
@@ -687,7 +773,7 @@ function TaskEntriesEditor({
                       </span>
                     )}
                     {isDone && (
-                      <span className="font-medium text-cyan-300">Completed (+XP)</span>
+                      <span className="font-medium text-cyan-300">Completed</span>
                     )}
                     {isMissed && (
                       <span className="font-medium text-amber-300/90">
@@ -822,7 +908,7 @@ function TaskEntriesEditor({
                       type="button"
                       onClick={() => onTickEntry(entry.kind, entry.id)}
                       aria-label={isDone ? 'Undo complete' : 'Mark complete'}
-                      title={isDone ? 'Completed (click to undo)' : 'Complete (+XP)'}
+                      title={isDone ? 'Completed (click to undo)' : 'Mark complete'}
                       className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border transition-all ${
                         isDone
                           ? 'border-cyan-300/70 bg-cyan-400/25 text-cyan-100 shadow-[0_0_14px_rgba(78,235,255,0.28)]'
@@ -1137,16 +1223,12 @@ export function GoalsView({
   activeDailyPlan,
   dailyHistory,
   scheduledDailyPlans,
-  gamification,
-  cycleLogs,
   initialSelectedGoalId,
   onUpdateGoals,
   onUpdateDailyPlan,
   onUpdateDailyHistory,
   onUpdateScheduledDailyPlans,
-  onUpdateGamification,
-  onUpdateCycleLog,
-  onOpenDayLogTab,
+  onOpenPrintablesTab,
   onOpenConnectedTab,
 }: GoalsViewProps) {
   const todayIso = toLocalDateKey(Date.now());
@@ -1170,12 +1252,15 @@ export function GoalsView({
     }
   }, [initialSelectedGoalId, goals]);
 
-  const [showTrophies, setShowTrophies] = useState(false);
   const [showDailyHistory, setShowDailyHistory] = useState(false);
   const [showGoalImportDrawer, setShowGoalImportDrawer] = useState(false);
   const [showScheduledDays, setShowScheduledDays] = useState(false);
   const [selectedImportIds, setSelectedImportIds] = useState<Record<string, boolean>>({});
   const [showSplitter, setShowSplitter] = useState(false);
+  const [showFriendJoinDrawer, setShowFriendJoinDrawer] = useState(false);
+  const [friendGoalCodeInput, setFriendGoalCodeInput] = useState('');
+  const [friendGoalError, setFriendGoalError] = useState<string | null>(null);
+  const [sharedCodePreview, setSharedCodePreview] = useState<string | null>(null);
 
   // Live clock tick (every 30s) for Priority deadline checks
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -1187,7 +1272,7 @@ export function GoalsView({
   // Multi-day Challenge Builder State (NO default 7-day title!)
   const [goalTitle, setGoalTitle] = useState('');
   const [titleError, setTitleError] = useState(false);
-  const [creatorCadence, setCreatorCadence] = useState<Exclude<GoalCadence, 'daily'>>('week');
+  const [creatorCadence, setCreatorCadence] = useState<Exclude<GoalCadence, 'daily' | 'phase'>>('week');
   const [accent, setAccent] = useState<StudySessionCard['accent']>('sky');
   const [creatorAppSource, setCreatorAppSource] = useState<ConnectedAppSource>('focuspair');
   const [creatorEffortLevel, setCreatorEffortLevel] = useState<GoalEffortLevel>('moderate');
@@ -1215,24 +1300,6 @@ export function GoalsView({
     return Number.isFinite(parsed) ? Math.max(1, Math.min(365, parsed)) : 30;
   }, [monthExactDaysInput]);
 
-  // Phase (string-backed inputs so typing/deleting/cutting works naturally!)
-  const [phaseDataMode, setPhaseDataMode] = useState<'3months' | '1month'>('3months');
-  const [phaseDate1, setPhaseDate1] = useState<string>(() => addDaysToIso(todayIso, -64));
-  const [phaseDate2, setPhaseDate2] = useState<string>(() => addDaysToIso(todayIso, -35));
-  const [phaseDate3, setPhaseDate3] = useState<string>(() => addDaysToIso(todayIso, -6));
-  const [phaseManualCycleDaysInput, setPhaseManualCycleDaysInput] = useState<string>('28');
-  const [phasePeriodDaysInput, setPhasePeriodDaysInput] = useState<string>('6');
-  const phaseManualCycleDays = useMemo(() => {
-    const parsed = Number.parseInt(phaseManualCycleDaysInput, 10);
-    return Number.isFinite(parsed) ? Math.max(18, Math.min(45, parsed)) : 28;
-  }, [phaseManualCycleDaysInput]);
-  const phasePeriodDays = useMemo(() => {
-    const parsed = Number.parseInt(phasePeriodDaysInput, 10);
-    return Number.isFinite(parsed) ? Math.max(1, Math.min(14, parsed)) : 6;
-  }, [phasePeriodDaysInput]);
-  const [phaseFilter, setPhaseFilter] = useState<'all' | GoalPhaseKind>('all');
-  const [showCycleTable, setShowCycleTable] = useState<boolean>(false);
-
   // Week / Month tab filters, Scope Master Plan, Drag-and-Drop & Expanded Bars
   const [selectedWeekTab, setSelectedWeekTab] = useState<'all' | number>('all');
   const [selectedMonthTab, setSelectedMonthTab] = useState<string>('all');
@@ -1245,8 +1312,6 @@ export function GoalsView({
   const [splitTotalValue, setSplitTotalValue] = useState('');
   const [splitUnitLabel, setSplitUnitLabel] = useState('pages');
 
-  // Floating feedback
-  const [floatingEvents, setFloatingEvents] = useState<FloatingEvent[]>([]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const activeGoal = useMemo(() => {
@@ -1256,31 +1321,10 @@ export function GoalsView({
     return goals.find((g) => g.id === activeSelection) ?? null;
   }, [activeSelection, goals]);
 
-  const levelInfo = useMemo(() => computeLevelInfo(gamification.xp), [gamification.xp]);
-
   const monthBreakdown = useMemo(
     () => buildCalendarMonthBreakdown(monthStart, monthEnd),
     [monthStart, monthEnd]
   );
-
-  const computedPhasePreview = useMemo(() => {
-    if (phaseDataMode === '1month') {
-      return {
-        avgDays: Math.max(18, Math.min(45, phaseManualCycleDays || 28)),
-        intervals: [] as number[],
-        sortedDates: phaseDate3 ? [phaseDate3] : [],
-      };
-    }
-    return computeAverageCycleFromDates([phaseDate1, phaseDate2, phaseDate3], 28);
-  }, [phaseDataMode, phaseDate1, phaseDate2, phaseDate3, phaseManualCycleDays]);
-
-  const pushFloating = (label: string, tone: FloatingEvent['tone'] = 'cyan') => {
-    const id = makeId('xp');
-    setFloatingEvents((prev) => [...prev.slice(-4), { id, label, tone }]);
-    window.setTimeout(() => {
-      setFloatingEvents((prev) => prev.filter((e) => e.id !== id));
-    }, 1450);
-  };
 
   const showNotice = (msg: string) => {
     setToastMessage(msg);
@@ -1289,35 +1333,93 @@ export function GoalsView({
     }, 3400);
   };
 
-  const awardCompletionRewards = (
-    baseXp: number,
-    isRescue: boolean,
-    updatedGoalSnapshot?: GoalPlan
-  ) => {
-    const result = applyGoalCompletionReward(
-      gamification,
-      baseXp,
-      isRescue,
-      updatedGoalSnapshot
-    );
-    onUpdateGamification((prev) =>
-      applyGoalCompletionReward(prev, baseXp, isRescue, updatedGoalSnapshot).nextStats
-    );
-    if (result.leveledUpTo) {
-      playCueSound('goal_levelup');
-      pushFloating(`LEVEL ${result.leveledUpTo} UNLOCKED!`, 'gold');
-      showNotice(`Leveled up to Level ${result.leveledUpTo}!`);
-    } else {
-      playCueSound('goal_tick');
-      pushFloating(
-        result.nextStats.combo >= 2
-          ? `+${result.earnedXp} XP · ${result.nextStats.combo}x Combo!`
-          : `+${result.earnedXp} XP`,
-        isRescue ? 'gold' : 'cyan'
-      );
+  const handleLaunchPresetGoal = (preset: StarterGoalPreset) => {
+    const now = Date.now();
+    const dayItems = preset.buildDayItems();
+    const steps: GoalStep[] = dayItems.map((item, idx) => {
+      const dateLabel = addDaysToDateKey(todayIso, idx);
+      const priorities: GoalTaskEntry[] = [
+        {
+          id: makeId('pri'),
+          kind: 'priority',
+          text: item.priority,
+          status: 'pending',
+        },
+      ];
+      const todos: GoalTaskEntry[] = item.todos.map((t) => ({
+        id: makeId('todo'),
+        kind: 'todo',
+        text: t,
+        status: 'pending',
+      }));
+      while (todos.length < 3) todos.push(makeEmptyEntry('todo'));
+      return {
+        stepNumber: idx + 1,
+        dateLabel,
+        monthKey: dateLabel.slice(0, 7),
+        priorities,
+        todos,
+        taskText: item.priority,
+        status: 'pending',
+        carryovers: [],
+      };
+    });
+
+    const newGoal: GoalPlan = {
+      id: makeId('goal'),
+      title: preset.title,
+      cadence: preset.cadence,
+      unit: preset.unit,
+      totalSteps: steps.length,
+      startDate: todayIso,
+      endDate: steps[steps.length - 1]?.dateLabel ?? todayIso,
+      accent: preset.accent,
+      appSource: preset.appSource,
+      effortLevel: preset.effortLevel,
+      steps,
+      trailingCarryovers: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    onUpdateGoals((prev) => [newGoal, ...prev]);
+    setActiveSelection(newGoal.id);
+    setSelectedWeekTab('all');
+    setSelectedMonthTab('all');
+    setExpandedSteps({ [`${newGoal.id}:1`]: true });
+    setSharedCodePreview(null);
+    playCueSound('goal_tick');
+    showNotice(`Started "${newGoal.title}" (${steps.length} days).`);
+  };
+
+  const handleJoinFriendGoal = (e: React.FormEvent) => {
+    e.preventDefault();
+    const decoded = decodeShareableGoalCode(friendGoalCodeInput, todayIso);
+    if (!decoded) {
+      setFriendGoalError('Please paste a valid FocusPair goal code starting with FOCUSPAIR-GOAL:.');
+      return;
     }
-    if (result.earnedShield) {
-      showNotice('3-streak reached — earned +1 Momentum Shield!');
+    setFriendGoalError(null);
+    onUpdateGoals((prev) => [decoded, ...prev]);
+    setActiveSelection(decoded.id);
+    setSelectedWeekTab('all');
+    setSelectedMonthTab('all');
+    setExpandedSteps({ [`${decoded.id}:1`]: true });
+    setFriendGoalCodeInput('');
+    setShowFriendJoinDrawer(false);
+    setSharedCodePreview(null);
+    playCueSound('goal_tick');
+    showNotice(`Joined "${decoded.title}" starting Day 1 today!`);
+  };
+
+  const handleShareGoalWithFriend = async (goal: GoalPlan) => {
+    const code = encodeShareableGoalCode(goal);
+    setSharedCodePreview(code);
+    try {
+      await navigator.clipboard.writeText(code);
+      showNotice(`Copied "${goal.title}" friend code — share it with your friend to start together!`);
+    } catch {
+      showNotice('Friend share code ready below — copy and send it to your friend.');
     }
   };
 
@@ -1717,7 +1819,7 @@ export function GoalsView({
     });
 
     if (!wasDone) {
-      awardCompletionRewards(kind === 'priority' ? 55 : 35, false);
+      playCueSound('goal_tick');
     }
   };
 
@@ -1745,7 +1847,7 @@ export function GoalsView({
       });
     }
     playCueSound('goal_carryover');
-    pushFloating('Saved to history for tomorrow', 'amber');
+    showNotice('Saved to history for tomorrow.');
   };
 
   const handleDailyRestoreEntry = (kind: 'priority' | 'todo', entryId: string) => {
@@ -1898,7 +2000,6 @@ export function GoalsView({
     upsertEntriesIntoScheduledDates([targetDateKey], entry, true);
     handleDailyDeleteEntry(entry.kind, entry.id);
     playCueSound('goal_carryover');
-    pushFloating(`Moved to ${formatShortDate(targetDateKey) ?? targetDateKey}`, 'amber');
     showNotice(
       `Moved "${entry.text.trim()}" to ${formatIsoWithWeekday(targetDateKey) ?? targetDateKey}.`
     );
@@ -1909,7 +2010,6 @@ export function GoalsView({
     if (!entry.text.trim() || cleanDates.length === 0) return;
     upsertEntriesIntoScheduledDates(cleanDates, entry, true);
     playCueSound('goal_tick');
-    pushFloating(`Copied to ${cleanDates.length}d`, 'cyan');
     showNotice(
       `Copied "${entry.text.trim()}" to ${cleanDates.length} selected ${cleanDates.length === 1 ? 'date' : 'dates'}.`
     );
@@ -2003,7 +2103,7 @@ export function GoalsView({
     void importedIds;
     setSelectedImportIds({});
     playCueSound('goal_tick');
-    pushFloating(`Imported ${itemsToImport.length} task${itemsToImport.length === 1 ? '' : 's'}!`, 'cyan');
+    showNotice(`Imported ${itemsToImport.length} task${itemsToImport.length === 1 ? '' : 's'} to today.`);
   };
 
   const handleImportStepToDaily = (goal: GoalPlan, step: GoalStep) => {
@@ -2081,14 +2181,13 @@ export function GoalsView({
     });
 
     playCueSound('goal_tick');
-    pushFloating(`Imported ${pendingToImport.length} to Today!`, 'cyan');
     showNotice(
       `Imported ${pendingToImport.length} task${pendingToImport.length === 1 ? '' : 's'} from "${goal.title}" (#${step.stepNumber}) into Today's Daily Plan.`
     );
   };
 
   // ============================================================================
-  // Multi-Day Challenge Handlers (Custom / Week / Month / Phase)
+  // Multi-Day Challenge Handlers (Custom / Week / Month)
   // ============================================================================
 
   const updateGoalById = (goalId: string, updater: (g: GoalPlan) => GoalPlan) => {
@@ -2103,14 +2202,10 @@ export function GoalsView({
       const w = Math.max(1, Math.min(52, weekCount || 1));
       return weekTrackBy === 'days' ? w * 7 : w;
     }
-    if (creatorCadence === 'month') {
-      return monthUseExactDays
-        ? Math.max(1, Math.min(365, monthExactDays || 30))
-        : monthBreakdown.totalDays;
-    }
-    return computedPhasePreview.avgDays;
+    return monthUseExactDays
+      ? Math.max(1, Math.min(365, monthExactDays || 30))
+      : monthBreakdown.totalDays;
   }, [
-    computedPhasePreview.avgDays,
     creatorCadence,
     endDate,
     monthBreakdown.totalDays,
@@ -2132,24 +2227,11 @@ export function GoalsView({
 
     let unit: GoalUnit = 'days';
     if (creatorCadence === 'week') unit = weekTrackBy === 'weeks' ? 'weeks' : 'days';
-    else if (creatorCadence === 'month') unit = 'days';
-    else if (creatorCadence === 'phase') unit = 'phase_days';
-
-    const phaseConfig: PhaseConfig | undefined =
-      creatorCadence === 'phase'
-        ? {
-            cycleDates: computedPhasePreview.sortedDates,
-            periodLengthDays: Math.max(1, Math.min(14, phasePeriodDays || 6)),
-            averageCycleDays: computedPhasePreview.avgDays,
-            dataMode: phaseDataMode,
-          }
-        : undefined;
 
     const steps = buildGoalSteps(
       plannedChallengeCount,
       creatorCadence,
       startDate,
-      phaseConfig,
       creatorCadence === 'month'
         ? {
             startMonth: monthStart,
@@ -2182,7 +2264,6 @@ export function GoalsView({
             ? monthStart
             : monthEnd
           : undefined,
-      phaseConfig,
       accent,
       appSource: creatorAppSource,
       effortLevel: creatorEffortLevel,
@@ -2196,11 +2277,11 @@ export function GoalsView({
     setActiveSelection(newGoal.id);
     setSelectedWeekTab('all');
     setSelectedMonthTab('all');
-    setPhaseFilter('all');
     setExpandedSteps({ [`${newGoal.id}:1`]: true });
     setGoalTitle('');
+    setSharedCodePreview(null);
     playCueSound('goal_tick');
-    pushFloating('Challenge Created!', 'gold');
+    showNotice(`Created "${newGoal.title}".`);
   };
 
   const handleStepSaveEntry = (
@@ -2353,7 +2434,7 @@ export function GoalsView({
       status: nextStatus,
     });
     if (!wasDone) {
-      awardCompletionRewards(kind === 'priority' ? 55 : 35, false, updatedGoal);
+      playCueSound('goal_tick');
     }
   };
 
@@ -2418,33 +2499,13 @@ export function GoalsView({
       status: 'missed',
     });
 
-    const shieldCushioned = gamification.shields > 0 && gamification.combo > 0;
-    onUpdateGamification((prev) => {
-      if (prev.shields > 0 && prev.combo > 0) {
-        return { ...prev, shields: prev.shields - 1, combo: Math.floor(prev.combo / 2) };
-      }
-      return { ...prev, combo: 0 };
-    });
-
-    if (shieldCushioned) {
-      showNotice(
-        nextStep
-          ? `Shield cushioned combo! "${carryoverItem.text}" placed below #${nextStep.stepNumber}.`
-          : `Shield cushioned combo! "${carryoverItem.text}" moved to catch-up below #${step.stepNumber}.`
-      );
-    } else {
-      showNotice(
-        nextStep
-          ? `"${carryoverItem.text}" placed below #${nextStep.stepNumber} for catch-up.`
-          : `"${carryoverItem.text}" placed into catch-up below #${step.stepNumber}.`
-      );
-    }
+    showNotice(
+      nextStep
+        ? `"${carryoverItem.text}" placed below #${nextStep.stepNumber} for catch-up.`
+        : `"${carryoverItem.text}" placed into catch-up below #${step.stepNumber}.`
+    );
 
     playCueSound('goal_carryover');
-    pushFloating(
-      nextStep ? `Moved below #${nextStep.stepNumber}` : 'Moved to Catch-Up',
-      'amber'
-    );
   };
 
   const handleStepRestoreEntry = (
@@ -2628,7 +2689,6 @@ export function GoalsView({
     }
 
     playCueSound('goal_tick');
-    pushFloating(`Copied to ${cleanDates.length}d`, 'cyan');
     showNotice(
       `Copied "${entry.text.trim()}" to ${cleanDates.length} selected ${cleanDates.length === 1 ? 'date' : 'dates'}.`
     );
@@ -2672,7 +2732,7 @@ export function GoalsView({
 
     updateGoalById(goal.id, () => updatedGoal);
     if (!wasUndoing) {
-      awardCompletionRewards(65, true, updatedGoal);
+      playCueSound('goal_tick');
     }
   };
 
@@ -2711,10 +2771,6 @@ export function GoalsView({
     }));
 
     playCueSound('goal_carryover');
-    pushFloating(
-      nextStep ? `Moved below #${nextStep.stepNumber}` : 'Moved to Catch-Up',
-      'amber'
-    );
   };
 
   const handleDeleteCarryover = (
@@ -2740,14 +2796,6 @@ export function GoalsView({
     const nextNum = goal.steps.length + 1;
     const lastDate = goal.steps[goal.steps.length - 1]?.dateLabel;
     const nextDate = lastDate ? addDaysToIso(lastDate, 1) : undefined;
-    const nextPhase =
-      goal.cadence === 'phase' && goal.phaseConfig
-        ? computeCyclePhaseForDay(
-            nextNum,
-            goal.phaseConfig.averageCycleDays,
-            goal.phaseConfig.periodLengthDays
-          )
-        : undefined;
 
     updateGoalById(goal.id, (g) => ({
       ...g,
@@ -2757,279 +2805,9 @@ export function GoalsView({
         createFreshStep(nextNum, {
           dateLabel: nextDate,
           monthKey: nextDate ? nextDate.slice(0, 7) : undefined,
-          phase: nextPhase,
         }),
       ],
     }));
-  };
-
-  const handleAddExtraPhaseDay = (goal: GoalPlan, phase: GoalPhaseKind) => {
-    if (goal.cadence !== 'phase') return;
-    let lastPhaseIdx = -1;
-    for (let i = 0; i < goal.steps.length; i++) {
-      if (goal.steps[i].phase === phase) {
-        lastPhaseIdx = i;
-      }
-    }
-    const insertIdx = lastPhaseIdx !== -1 ? lastPhaseIdx + 1 : goal.steps.length;
-    const insertStepNum = insertIdx + 1;
-
-    updateGoalById(goal.id, (g) => {
-      const inserted = createFreshStep(insertStepNum, { phase });
-      const rawSteps = [
-        ...g.steps.slice(0, insertIdx),
-        inserted,
-        ...g.steps.slice(insertIdx),
-      ];
-      const baseAnchor =
-        g.steps[0]?.dateLabel ??
-        g.phaseConfig?.cycleDates?.[g.phaseConfig.cycleDates.length - 1] ??
-        g.startDate;
-      const renumberedSteps = rawSteps.map((s, idx) => {
-        const nextDate = baseAnchor ? addDaysToIso(baseAnchor, idx) : s.dateLabel;
-        return {
-          ...s,
-          stepNumber: idx + 1,
-          dateLabel: nextDate,
-          monthKey: nextDate ? nextDate.slice(0, 7) : s.monthKey,
-          carryovers: s.carryovers.map((co) => ({
-            ...co,
-            originStepNumber:
-              co.originStepNumber >= insertStepNum
-                ? co.originStepNumber + 1
-                : co.originStepNumber,
-          })),
-        };
-      });
-      const nextPeriodDays =
-        phase === 'menstrual'
-          ? renumberedSteps.filter((s) => s.phase === 'menstrual').length
-          : g.phaseConfig?.periodLengthDays ?? 6;
-
-      return {
-        ...g,
-        totalSteps: renumberedSteps.length,
-        endDate: renumberedSteps[renumberedSteps.length - 1]?.dateLabel ?? g.endDate,
-        ...(g.phaseConfig
-          ? {
-              phaseConfig: {
-                ...g.phaseConfig,
-                periodLengthDays: nextPeriodDays,
-                averageCycleDays: renumberedSteps.length,
-              },
-            }
-          : {}),
-        steps: renumberedSteps,
-      };
-    });
-
-    setExpandedSteps((prev) => ({
-      ...prev,
-      [`${goal.id}:${insertStepNum}`]: true,
-    }));
-    playCueSound('goal_tick');
-    showNotice(`Added +1 day to ${PHASE_META[phase].label} Phase (Day #${insertStepNum}).`);
-  };
-
-  const handleUpdateStepPhase = (
-    goal: GoalPlan,
-    stepNumber: number,
-    nextPhase: GoalPhaseKind
-  ) => {
-    updateGoalById(goal.id, (g) => {
-      const nextSteps = g.steps.map((s) =>
-        s.stepNumber === stepNumber ? { ...s, phase: nextPhase } : s
-      );
-      const nextPeriodDays = nextSteps.filter((s) => s.phase === 'menstrual').length;
-      return {
-        ...g,
-        ...(g.phaseConfig
-          ? {
-              phaseConfig: {
-                ...g.phaseConfig,
-                periodLengthDays: Math.max(1, nextPeriodDays),
-              },
-            }
-          : {}),
-        steps: nextSteps,
-      };
-    });
-  };
-
-  const handleStartNewCycleToday = (goal: GoalPlan) => {
-    if (goal.cadence !== 'phase') return;
-    const periodLen = goal.phaseConfig?.periodLengthDays ?? 6;
-    updateGoalById(goal.id, (g) => {
-      const existingDates = g.phaseConfig?.cycleDates ?? [];
-      const nextDates = Array.from(new Set([...existingDates, todayIso])).sort((a, b) =>
-        a.localeCompare(b)
-      );
-      const total = g.steps.length;
-      const nextSteps = g.steps.map((s, idx) => {
-        const dateLabel = addDaysToIso(todayIso, idx);
-        return {
-          ...s,
-          dateLabel,
-          monthKey: dateLabel.slice(0, 7),
-          phase: computeCyclePhaseForDay(idx + 1, total, periodLen),
-        };
-      });
-      return {
-        ...g,
-        startDate: todayIso,
-        endDate: nextSteps[nextSteps.length - 1]?.dateLabel ?? g.endDate,
-        phaseConfig: {
-          cycleDates: nextDates,
-          periodLengthDays: periodLen,
-          averageCycleDays: total,
-          dataMode: g.phaseConfig?.dataMode ?? '1month',
-        },
-        steps: nextSteps,
-      };
-    });
-    playCueSound('goal_tick');
-    showNotice(`Started fresh Cycle Day 1 from ${todayIso} (${periodLen} menstrual days).`);
-  };
-
-  const handleQuickCreatePeriodGoal = () => {
-    const now = Date.now();
-    const phaseConfig: PhaseConfig = {
-      cycleDates: [todayIso],
-      periodLengthDays: 6,
-      averageCycleDays: 28,
-      dataMode: '1month',
-    };
-    const steps = buildGoalSteps(28, 'phase', todayIso, phaseConfig);
-    const created: GoalPlan = {
-      id: makeId('goal'),
-      title: 'My Cycle Tracker',
-      cadence: 'phase',
-      unit: 'phase_days',
-      totalSteps: steps.length,
-      startDate: todayIso,
-      endDate: steps[steps.length - 1]?.dateLabel,
-      phaseConfig,
-      accent: 'rose',
-      steps,
-      trailingCarryovers: [],
-      createdAt: now,
-      updatedAt: now,
-    };
-    onUpdateGoals((prev) => [created, ...prev]);
-    setActiveSelection(created.id);
-    setPhaseFilter('all');
-    setShowCycleTable(true);
-    playCueSound('goal_tick');
-    showNotice('Created 28-day Monthly Phases tracker (Days 1–6 Menstrual).');
-  };
-
-  const cycleAnalytics = useMemo(
-    () =>
-      deriveCycleStatsFromLogs(
-        activeGoal?.cadence === 'phase' ? activeGoal : null,
-        cycleLogs
-      ),
-    [activeGoal, cycleLogs]
-  );
-
-  const handleRecalculatePhasesFromPreviousCycle = (goal: GoalPlan) => {
-    if (goal.cadence !== 'phase') return;
-    const stats = deriveCycleStatsFromLogs(goal, cycleLogs);
-    const total = stats.detectedCycleDays;
-    const periodLen = stats.detectedPeriodDays;
-    const anchor =
-      goal.steps[0]?.dateLabel ??
-      goal.phaseConfig?.cycleDates?.[goal.phaseConfig.cycleDates.length - 1] ??
-      goal.startDate ??
-      todayIso;
-
-    updateGoalById(goal.id, (g) => {
-      const nextSteps: GoalStep[] = Array.from({ length: total }, (_, idx) => {
-        const existing = g.steps[idx];
-        const stepNum = idx + 1;
-        const dateLabel = existing?.dateLabel ?? addDaysToIso(anchor, idx);
-        const phase = computeCyclePhaseForDay(stepNum, total, periodLen);
-        if (existing) {
-          return {
-            ...existing,
-            stepNumber: stepNum,
-            dateLabel,
-            monthKey: dateLabel.slice(0, 7),
-            phase,
-          };
-        }
-        return createFreshStep(stepNum, {
-          dateLabel,
-          monthKey: dateLabel.slice(0, 7),
-          phase,
-        });
-      });
-
-      return {
-        ...g,
-        totalSteps: nextSteps.length,
-        startDate: nextSteps[0]?.dateLabel ?? g.startDate,
-        endDate: nextSteps[nextSteps.length - 1]?.dateLabel ?? g.endDate,
-        phaseConfig: {
-          cycleDates: stats.episodes.length > 0
-            ? stats.episodes.map((e) => e.startDate)
-            : g.phaseConfig?.cycleDates ?? [anchor],
-          periodLengthDays: periodLen,
-          averageCycleDays: total,
-          dataMode: g.phaseConfig?.dataMode ?? '3months',
-        },
-        steps: nextSteps,
-      };
-    });
-    playCueSound('goal_tick');
-    showNotice(
-      `Recalculated phases from previous cycle (${total}d cycle, ${periodLen}d menstrual).`
-    );
-  };
-
-  const handleAddNextMonthPredictedCycle = (goal: GoalPlan) => {
-    if (goal.cadence !== 'phase') return;
-    const stats = deriveCycleStatsFromLogs(goal, cycleLogs);
-    const cycleLen = stats.detectedCycleDays;
-    const periodLen = stats.detectedPeriodDays;
-    const lastExistingDate =
-      resolveStepDateIso(goal, goal.steps[goal.steps.length - 1]) ??
-      goal.endDate ??
-      todayIso;
-    const startNextIso = addDaysToIso(lastExistingDate, 1);
-
-    updateGoalById(goal.id, (g) => {
-      const startNum = g.steps.length + 1;
-      const appended: GoalStep[] = Array.from({ length: cycleLen }, (_, idx) => {
-        const dateLabel = addDaysToIso(startNextIso, idx);
-        const phase = computeCyclePhaseForDay(idx + 1, cycleLen, periodLen);
-        return createFreshStep(startNum + idx, {
-          dateLabel,
-          monthKey: dateLabel.slice(0, 7),
-          phase,
-        });
-      });
-      const combined = [...g.steps, ...appended];
-      const existingStarts = g.phaseConfig?.cycleDates ?? [];
-      return {
-        ...g,
-        totalSteps: combined.length,
-        endDate: combined[combined.length - 1]?.dateLabel ?? g.endDate,
-        phaseConfig: {
-          cycleDates: Array.from(new Set([...existingStarts, startNextIso])).sort((a, b) =>
-            a.localeCompare(b)
-          ),
-          periodLengthDays: periodLen,
-          averageCycleDays: cycleLen,
-          dataMode: g.phaseConfig?.dataMode ?? '3months',
-        },
-        steps: combined,
-      };
-    });
-    playCueSound('goal_tick');
-    showNotice(
-      `Added next month cycle (${cycleLen}d · ${periodLen}d menstrual starting ${formatIsoWithWeekday(startNextIso) ?? startNextIso}).`
-    );
   };
 
   const handleSmartSplit = (e: React.FormEvent) => {
@@ -3072,7 +2850,7 @@ export function GoalsView({
     setShowSplitter(false);
     setSplitTotalValue('');
     playCueSound('goal_tick');
-    pushFloating('Filled Priority #1 Across Bars!', 'cyan');
+    showNotice('Filled Priority #1 across empty bars.');
   };
 
   // ============================================================================
@@ -3219,7 +2997,7 @@ export function GoalsView({
 
     updateGoalById(goal.id, () => updatedGoal);
     if (!wasDone) {
-      awardCompletionRewards(kind === 'priority' ? 55 : 35, false, updatedGoal);
+      playCueSound('goal_tick');
     }
   };
 
@@ -3383,7 +3161,6 @@ export function GoalsView({
       [`${goal.id}:${targetStepNumber}`]: true,
     }));
     playCueSound('goal_tick');
-    pushFloating(`Placed in #${targetStepNumber}!`, 'cyan');
     showNotice(`Placed "${cleanText}" into #${targetStepNumber}.`);
   };
 
@@ -3472,9 +3249,6 @@ export function GoalsView({
   const displayedSteps = useMemo(() => {
     if (!activeGoal) return [];
     let list = activeGoal.steps;
-    if (activeGoal.cadence === 'phase' && phaseFilter !== 'all') {
-      list = list.filter((s) => s.phase === phaseFilter);
-    }
     if (weekTabsForActiveGoal.length > 0 && selectedWeekTab !== 'all') {
       const start = (selectedWeekTab - 1) * 7 + 1;
       const end = selectedWeekTab * 7;
@@ -3490,7 +3264,6 @@ export function GoalsView({
   }, [
     activeGoal,
     monthTabsForActiveGoal.length,
-    phaseFilter,
     selectedMonthTab,
     selectedWeekTab,
     weekTabsForActiveGoal.length,
@@ -3499,12 +3272,6 @@ export function GoalsView({
   const activeScopeInfo = useMemo(() => {
     if (!activeGoal) {
       return { scopeKey: 'all', label: 'Goal Plan' };
-    }
-    if (activeGoal.cadence === 'phase' && phaseFilter !== 'all') {
-      return {
-        scopeKey: `phase:${phaseFilter}`,
-        label: `${PHASE_META[phaseFilter].label} Phase`,
-      };
     }
     if (weekTabsForActiveGoal.length > 0 && selectedWeekTab !== 'all') {
       return {
@@ -3519,22 +3286,19 @@ export function GoalsView({
       };
     }
     const label =
-      activeGoal.cadence === 'phase'
-        ? 'All Phases Cycle'
-        : activeGoal.cadence === 'week'
-          ? weekTabsForActiveGoal.length > 1
-            ? `All ${weekTabsForActiveGoal.length} Weeks`
-            : 'Whole Week Plan'
-          : activeGoal.cadence === 'month'
-            ? monthTabsForActiveGoal.length > 1
-              ? 'All Months'
-              : monthTabsForActiveGoal[0]?.label ?? 'Monthly Plan'
-            : 'Entire Challenge';
+      activeGoal.cadence === 'week'
+        ? weekTabsForActiveGoal.length > 1
+          ? `All ${weekTabsForActiveGoal.length} Weeks`
+          : 'Whole Week Plan'
+        : activeGoal.cadence === 'month'
+          ? monthTabsForActiveGoal.length > 1
+            ? 'All Months'
+            : monthTabsForActiveGoal[0]?.label ?? 'Monthly Plan'
+          : 'Entire Challenge';
     return { scopeKey: 'all', label };
   }, [
     activeGoal,
     monthTabsForActiveGoal,
-    phaseFilter,
     selectedMonthTab,
     selectedWeekTab,
     weekTabsForActiveGoal.length,
@@ -3566,30 +3330,7 @@ export function GoalsView({
   }, [activeDailyPlan]);
 
   return (
-    <main className="relative z-10 mx-auto flex w-full max-w-[1160px] flex-1 flex-col gap-5 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8 quiet-scroll">
-      {/* Floating XP / Gamification Bursts */}
-      {floatingEvents.length > 0 && (
-        <div
-          aria-live="polite"
-          className="pointer-events-none fixed right-6 top-20 z-50 flex flex-col items-end gap-2"
-        >
-          {floatingEvents.map((ev) => (
-            <div
-              key={ev.id}
-              className={`animate-xp-float font-mono-tabular rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-lg backdrop-blur-md ${
-                ev.tone === 'gold'
-                  ? 'border-amber-300/60 bg-amber-400/20 text-amber-100 shadow-amber-500/20'
-                  : ev.tone === 'amber'
-                    ? 'border-amber-300/45 bg-slate-900/85 text-amber-200'
-                    : 'border-cyan-300/60 bg-cyan-400/20 text-cyan-100 shadow-cyan-500/20'
-              }`}
-            >
-              {ev.label}
-            </div>
-          ))}
-        </div>
-      )}
-
+    <main className="relative z-10 mx-auto flex w-full max-w-[1160px] flex-1 flex-col gap-4 overflow-y-auto px-3 py-4 sm:gap-5 sm:px-6 sm:py-6 lg:px-8 quiet-scroll">
       {toastMessage && (
         <div className="glass-panel flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs text-cyan-100">
           <span className="flex items-center gap-2">
@@ -3607,166 +3348,134 @@ export function GoalsView({
         </div>
       )}
 
-      {/* 1. Gamified Command Strip */}
-      <section className="glass-panel rounded-2xl p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="goal-number-node-done font-mono-tabular flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-base font-bold text-slate-100">
-              L{levelInfo.level}
-            </div>
-            <div className="min-w-[200px]">
-              <div className="flex items-center gap-2 text-xs text-cyan-200/85">
-                <span className="font-semibold text-slate-100">{levelInfo.rankTitle}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono-tabular text-amber-200">
-                  {gamification.xp} XP
-                </span>
-              </div>
-              <div className="mt-1.5 flex items-center gap-2.5">
-                <div className="h-2 w-44 overflow-hidden rounded-full bg-slate-900/80 sm:w-56">
-                  <div
-                    className="bio-progress h-full rounded-full transition-all duration-300"
-                    style={{ width: `${levelInfo.progressPct}%` }}
-                  />
-                </div>
-                <span className="font-mono-tabular text-[11px] text-slate-300/80">
-                  {levelInfo.xpIntoLevel}/{levelInfo.xpNeeded} XP
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-4 sm:gap-6">
-            <div className="flex items-center gap-2">
-              <Flame
-                className={`h-4 w-4 ${
-                  gamification.combo >= 3
-                    ? 'text-amber-300 drop-shadow-[0_0_8px_rgba(251,191,36,0.8)]'
-                    : 'text-cyan-300/80'
-                }`}
-              />
-              <div className="text-xs">
-                <span className="font-mono-tabular font-semibold text-slate-100">
-                  {gamification.combo}x
-                </span>{' '}
-                <span className="text-slate-400">
-                  Combo (best {gamification.bestCombo}x)
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <Shield className="h-4 w-4 text-cyan-300" />
-              <div className="text-xs">
-                <span className="font-mono-tabular font-semibold text-slate-100">
-                  {gamification.shields}/3
-                </span>{' '}
-                <span className="text-slate-400">Shields</span>
-              </div>
-            </div>
-
-            <div className="text-xs text-slate-400">
-              <span className="font-mono-tabular font-semibold text-slate-100">
-                {gamification.totalStepsCompleted}
-              </span>{' '}
-              cleared
-              {gamification.rescuesCompleted > 0 && (
-                <>
-                  {' '}
-                  <span aria-hidden="true">·</span>{' '}
-                  <span className="font-mono-tabular text-amber-200">
-                    {gamification.rescuesCompleted} rescued
-                  </span>
-                </>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowTrophies((v) => !v)}
-              className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                showTrophies
-                  ? 'bio-glow-chip'
-                  : 'border-cyan-200/20 bg-cyan-400/[0.06] text-slate-200 hover:border-cyan-300/45'
-              }`}
-            >
-              <Trophy className="h-3.5 w-3.5 text-amber-300" />
-              Trophies ({gamification.unlockedBadges.length}/{BADGE_DEFS.length})
-            </button>
-          </div>
-        </div>
-
-        {showTrophies && (
-          <div className="mt-4 grid grid-cols-1 gap-2.5 border-t border-cyan-200/[0.1] pt-4 sm:grid-cols-2 lg:grid-cols-3">
-            {BADGE_DEFS.map((b) => {
-              const unlocked = gamification.unlockedBadges.includes(b.id);
-              return (
-                <div
-                  key={b.id}
-                  className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                    unlocked
-                      ? 'border-amber-300/40 bg-gradient-to-r from-cyan-400/10 to-amber-400/10'
-                      : 'border-cyan-200/10 bg-slate-950/35 opacity-60'
-                  }`}
-                >
-                  <Award
-                    className={`mt-0.5 h-4 w-4 shrink-0 ${
-                      unlocked ? 'text-amber-300' : 'text-slate-500'
-                    }`}
-                  />
-                  <div>
-                    <p className="text-xs font-semibold text-slate-100">{b.title}</p>
-                    <p className="text-[11px] text-slate-300/80">{b.desc}</p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 2. Organized Goals & Daily Plan Shelf (With Direct Delete Buttons) */}
-      <section className="glass-panel rounded-2xl p-4 sm:p-5">
+      {/* 1. Organized Goals, Starter Presets & Friend Sharing Shelf */}
+      <section className="glass-panel rounded-2xl p-3.5 sm:p-5">
         <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-slate-100">Your Goals &amp; Daily Plan</h2>
             <p className="text-[11px] text-slate-400">
-              Select a plan to work on, or remove extra challenges anytime.
+              Start a quick goal, join a friend&apos;s plan, or manage today&apos;s list.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenPrintablesTab && (
+              <button
+                type="button"
+                onClick={onOpenPrintablesTab}
+                className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-2.5 py-1.5 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
+              >
+                <Printer className="h-3.5 w-3.5 text-cyan-300" />
+                Printables
+              </button>
+            )}
             {onOpenConnectedTab && (
               <button
                 type="button"
                 onClick={onOpenConnectedTab}
-                className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-3 py-2 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
+                className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-2.5 py-1.5 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
               >
                 <Link2 className="h-3.5 w-3.5 text-cyan-300" />
-                Connected Apps &amp; Months
+                Connected Apps
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setShowFriendJoinDrawer((v) => !v);
+                setFriendGoalError(null);
+              }}
+              className={`flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                showFriendJoinDrawer
+                  ? 'bio-glow-chip'
+                  : 'border-cyan-200/20 bg-cyan-400/[0.06] text-cyan-100 hover:border-cyan-300/45'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5 text-amber-300" />
+              Join Friend&apos;s Goal
+            </button>
             <button
               type="button"
               onClick={() =>
                 setActiveSelection((cur) => (cur === 'creator' ? 'daily' : 'creator'))
               }
-              className="bio-btn-primary flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold"
+              className="bio-btn-primary flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
             >
               {activeSelection === 'creator' ? (
                 <>
-                  <Sun className="h-4 w-4" />
+                  <Sun className="h-3.5 w-3.5" />
                   Back to Daily Plan
                 </>
               ) : (
                 <>
-                  <Plus className="h-4 w-4" />
+                  <Plus className="h-3.5 w-3.5" />
                   New Challenge
                 </>
               )}
             </button>
           </div>
         </div>
+
+        {/* Quick-Start Goal Presets */}
+        <div className="mb-3.5 flex flex-wrap items-center gap-2 rounded-xl border border-cyan-200/12 bg-[#04111b]/60 p-2.5">
+          <span className="text-[11px] font-semibold text-cyan-200/90 px-1">
+            Quick Start:
+          </span>
+          {STARTER_GOAL_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => handleLaunchPresetGoal(preset)}
+              title={preset.subtitle}
+              className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-200/18 bg-cyan-400/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-100 transition-colors hover:border-cyan-300/45 hover:bg-cyan-400/[0.12]"
+            >
+              <Plus className="h-3 w-3 text-cyan-300" />
+              {preset.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Friend Goal Join Drawer */}
+        {showFriendJoinDrawer && (
+          <form
+            onSubmit={handleJoinFriendGoal}
+            className="mb-3.5 space-y-2 rounded-xl border border-amber-300/30 bg-[#04111b]/80 p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-amber-100">
+                Paste a friend&apos;s shared goal code to start together from Day 1 today:
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowFriendJoinDrawer(false)}
+                className="cursor-pointer text-slate-400 hover:text-slate-100"
+              >
+                Close
+              </button>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={friendGoalCodeInput}
+                onChange={(e) => {
+                  setFriendGoalCodeInput(e.target.value);
+                  if (friendGoalError) setFriendGoalError(null);
+                }}
+                placeholder="Paste FOCUSPAIR-GOAL:... code from your friend"
+                className="bio-input min-w-0 flex-1 rounded-lg px-3 py-2 text-xs text-slate-100"
+              />
+              <button
+                type="submit"
+                className="bio-btn-primary cursor-pointer whitespace-nowrap rounded-lg px-3.5 py-2 text-xs font-semibold"
+              >
+                Start Together
+              </button>
+            </div>
+            {friendGoalError && (
+              <p className="text-[11px] text-rose-300">{friendGoalError}</p>
+            )}
+          </form>
+        )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {/* Today's Daily Plan Card (Always Present & Auto-Dated) */}
@@ -3822,7 +3531,7 @@ export function GoalsView({
                   setActiveSelection(g.id);
                   setSelectedWeekTab('all');
                   setSelectedMonthTab('all');
-                  setPhaseFilter('all');
+                  setSharedCodePreview(null);
                   setExpandedSteps((prev) => ({
                     ...prev,
                     [`${g.id}:${dayProg.currentStepNumber}`]: true,
@@ -3836,7 +3545,7 @@ export function GoalsView({
                     setActiveSelection(g.id);
                     setSelectedWeekTab('all');
                     setSelectedMonthTab('all');
-                    setPhaseFilter('all');
+                    setSharedCodePreview(null);
                   }
                 }}
                 className={`group flex cursor-pointer flex-col justify-between rounded-xl border p-3.5 text-left transition-all ${
@@ -3916,7 +3625,7 @@ export function GoalsView({
        * VIEW A: TODAY'S AUTO-EXPIRING DAILY PLAN (3 Priorities + 5 To-Dos)
        * ==================================================================== */}
       {activeSelection === 'daily' && (
-        <section className="glass-panel space-y-5 rounded-2xl p-5 sm:p-7">
+        <section className="glass-panel space-y-5 rounded-2xl p-3.5 sm:p-6">
           {/* Header */}
           <div className="flex flex-wrap items-start justify-between gap-3 border-b border-cyan-200/[0.1] pb-4">
             <div>
@@ -3928,7 +3637,7 @@ export function GoalsView({
                   {dailySavedCount.done}/{dailySavedCount.total} cleared
                 </span>
               </div>
-              <h2 className="font-display mt-1 text-xl font-semibold text-slate-100 sm:text-2xl">
+              <h2 className="font-display mt-1 text-lg font-semibold text-slate-100 sm:text-2xl">
                 {formatFullDateHeading(activeDailyPlan.dateKey)}
               </h2>
             </div>
@@ -4365,7 +4074,6 @@ export function GoalsView({
                         ...(step.priorities ?? []).filter((p) => p.text.trim()),
                         ...(step.todos ?? []).filter((t) => t.text.trim()),
                       ];
-                      const phaseLabel = step.phase ? PHASE_META[step.phase].label : null;
                       return (
                         <div
                           key={`${goal.id}-${step.stepNumber}`}
@@ -4377,9 +4085,6 @@ export function GoalsView({
                               <span className="font-mono-tabular rounded bg-cyan-400/15 px-1.5 py-0.5 text-[11px] text-cyan-100">
                                 #{step.stepNumber}
                               </span>
-                              {phaseLabel && (
-                                <span className="text-amber-200">{phaseLabel} Phase</span>
-                              )}
                               {isTodayMatch && (
                                 <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
                                   Today&apos;s Step
@@ -4494,106 +4199,6 @@ export function GoalsView({
             </div>
           )}
 
-          {/* Synced Cycle & Daily Check-In Strip (links Daily Plan <-> Monthly Phases <-> Day Log) */}
-          {(() => {
-            const cycleCtx = resolveActiveCycleContext(goals, activeDailyPlan.dateKey);
-            const todayLog: CycleDayLog = cycleLogs[activeDailyPlan.dateKey] ?? {
-              dateKey: activeDailyPlan.dateKey,
-              flow: 'none',
-              symptoms: [],
-              note: '',
-              updatedAt: Date.now(),
-            };
-            return (
-              <div className="rounded-xl border border-rose-300/25 bg-rose-500/[0.06] p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <HeartPulse className="h-4 w-4 text-rose-300" />
-                    <span className="text-xs font-semibold text-rose-100">
-                      Period &amp; Cycle Sync ({activeDailyPlan.dateKey})
-                    </span>
-                    {cycleCtx ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (cycleCtx.phaseGoal) {
-                            setActiveSelection(cycleCtx.phaseGoal.id);
-                          }
-                        }}
-                        className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                          PHASE_META[cycleCtx.phase].chipClass
-                        }`}
-                      >
-                        Cycle Day {cycleCtx.cycleDay}/{cycleCtx.totalCycleDays} ·{' '}
-                        {PHASE_META[cycleCtx.phase].label}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleQuickCreatePeriodGoal}
-                        className="flex cursor-pointer items-center gap-1 rounded-md border border-rose-300/40 bg-rose-400/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-100 hover:bg-rose-400/25"
-                      >
-                        <Sparkles className="h-3 w-3" />
-                        Start 28-Day Period Tracker (6d Menstrual)
-                      </button>
-                    )}
-                  </div>
-
-                  {onOpenDayLogTab && (
-                    <button
-                      type="button"
-                      onClick={onOpenDayLogTab}
-                      className="flex cursor-pointer items-center gap-1 rounded-md border border-cyan-300/30 bg-cyan-400/10 px-2.5 py-1 text-[11px] font-medium text-cyan-100 hover:bg-cyan-400/20"
-                    >
-                      <PenTool className="h-3 w-3" />
-                      Open 4 AM–3 AM Sheet
-                    </button>
-                  )}
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  <span className="text-[11px] text-slate-300">Today&apos;s Flow:</span>
-                  {FLOW_LEVEL_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() =>
-                        onUpdateCycleLog(activeDailyPlan.dateKey, (prev) => ({
-                          ...prev,
-                          dateKey: activeDailyPlan.dateKey,
-                          flow: opt.value,
-                          updatedAt: Date.now(),
-                        }))
-                      }
-                      className={`cursor-pointer rounded-md border px-2 py-0.5 text-[11px] font-medium ${
-                        todayLog.flow === opt.value
-                          ? `${opt.chipClass} ring-1 ring-rose-300/70`
-                          : 'border-cyan-200/12 bg-slate-950/50 text-slate-400 hover:text-slate-100'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-
-                  <input
-                    type="text"
-                    value={todayLog.note}
-                    onChange={(e) =>
-                      onUpdateCycleLog(activeDailyPlan.dateKey, (prev) => ({
-                        ...prev,
-                        dateKey: activeDailyPlan.dateKey,
-                        note: e.target.value,
-                        updatedAt: Date.now(),
-                      }))
-                    }
-                    placeholder="Synced cycle / wellness note..."
-                    className="bio-input min-w-[210px] flex-1 rounded-lg px-2.5 py-1 text-xs text-slate-100"
-                  />
-                </div>
-              </div>
-            );
-          })()}
-
           {/* Priorities (3 default + infinite) + To-Do List (5 default + infinite) */}
           <TaskEntriesEditor
             scopeKey={`daily:${activeDailyPlan.dateKey}`}
@@ -4620,10 +4225,10 @@ export function GoalsView({
       )}
 
       {/* ====================================================================
-       * VIEW B: CREATE MULTI-DAY CHALLENGE (Custom / Week / Month / Phase)
+       * VIEW B: CREATE MULTI-DAY CHALLENGE (Custom / Week / Month)
        * ==================================================================== */}
       {activeSelection === 'creator' && (
-        <section className="glass-panel rounded-2xl p-6 sm:p-7">
+        <section className="glass-panel rounded-2xl p-4 sm:p-6">
           <form onSubmit={handleCreateChallenge} className="space-y-6">
             <div>
               <p className="text-xs font-medium text-cyan-200/85">
@@ -4682,7 +4287,7 @@ export function GoalsView({
                 )
               </p>
 
-              <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {(
                   [
                     {
@@ -4701,13 +4306,7 @@ export function GoalsView({
                       key: 'month' as const,
                       label: 'Month',
                       sub: 'Real calendar days & range',
-                      icon: Trophy,
-                    },
-                    {
-                      key: 'phase' as const,
-                      label: 'Phase',
-                      sub: 'Cycle energy planner',
-                      icon: HeartPulse,
+                      icon: Calendar,
                     },
                   ] as const
                 ).map((mode) => {
@@ -4995,158 +4594,6 @@ export function GoalsView({
                 </div>
               )}
 
-              {creatorCadence === 'phase' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-medium text-slate-100">
-                        Women&apos;s Cycle Calibration
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-slate-300/80">
-                        Use your last 3 period start dates for an accurate cycle length, or quick-enter 1 month.
-                      </p>
-                    </div>
-
-                    <div className="flex rounded-lg border border-cyan-200/15 bg-slate-950/60 p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setPhaseDataMode('3months')}
-                        className={`cursor-pointer rounded-md px-3 py-1 ${
-                          phaseDataMode === '3months'
-                            ? 'bg-cyan-400/20 text-cyan-100'
-                            : 'text-slate-400'
-                        }`}
-                      >
-                        3 Months Data
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPhaseDataMode('1month')}
-                        className={`cursor-pointer rounded-md px-3 py-1 ${
-                          phaseDataMode === '1month'
-                            ? 'bg-cyan-400/20 text-cyan-100'
-                            : 'text-slate-400'
-                        }`}
-                      >
-                        Only 1 Month
-                      </button>
-                    </div>
-                  </div>
-
-                  {phaseDataMode === '3months' ? (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Cycle 1 Start Date
-                        </label>
-                        <input
-                          type="date"
-                          value={phaseDate1}
-                          onChange={(e) => setPhaseDate1(e.target.value)}
-                          className="bio-input w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Cycle 2 Start Date
-                        </label>
-                        <input
-                          type="date"
-                          value={phaseDate2}
-                          onChange={(e) => setPhaseDate2(e.target.value)}
-                          className="bio-input w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Most Recent Period Start
-                        </label>
-                        <input
-                          type="date"
-                          value={phaseDate3}
-                          onChange={(e) => setPhaseDate3(e.target.value)}
-                          className="bio-input w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Period Length (days)
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={phasePeriodDaysInput}
-                          onChange={(e) =>
-                            setPhasePeriodDaysInput(e.target.value.replace(/[^0-9]/g, ''))
-                          }
-                          onBlur={() => setPhasePeriodDaysInput(String(phasePeriodDays))}
-                          placeholder="e.g. 5 or 6"
-                          className="bio-input font-mono-tabular w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Last Period Start Date
-                        </label>
-                        <input
-                          type="date"
-                          value={phaseDate3}
-                          onChange={(e) => setPhaseDate3(e.target.value)}
-                          className="bio-input w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Typical Cycle Days
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={phaseManualCycleDaysInput}
-                          onChange={(e) =>
-                            setPhaseManualCycleDaysInput(e.target.value.replace(/[^0-9]/g, ''))
-                          }
-                          onBlur={() =>
-                            setPhaseManualCycleDaysInput(String(phaseManualCycleDays))
-                          }
-                          placeholder="e.g. 28"
-                          className="bio-input font-mono-tabular w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11px] text-slate-300">
-                          Period Length (days)
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={phasePeriodDaysInput}
-                          onChange={(e) =>
-                            setPhasePeriodDaysInput(e.target.value.replace(/[^0-9]/g, ''))
-                          }
-                          onBlur={() => setPhasePeriodDaysInput(String(phasePeriodDays))}
-                          placeholder="e.g. 5 or 6"
-                          className="bio-input font-mono-tabular w-full rounded-lg px-2.5 py-2 text-xs text-slate-100"
-                        />
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="rounded-lg border border-cyan-200/15 bg-slate-950/45 px-3.5 py-2 text-xs text-slate-200">
-                    Computed cycle:{' '}
-                    <strong className="text-cyan-200">{computedPhasePreview.avgDays} days</strong>
-                    {computedPhasePreview.intervals.length > 0 && (
-                      <span className="text-slate-400">
-                        {' '}
-                        (from {computedPhasePreview.intervals.join('d & ')}d cycles)
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
 
             {/* App Source & Effort Load (Synced across Quran Mushaf & Study Website) */}
@@ -5261,7 +4708,7 @@ export function GoalsView({
        * VIEW C: MULTI-DAY CHALLENGE WORKSPACE (Day X of Y + Bars 1..N)
        * ==================================================================== */}
       {activeGoal && challengeDayInfo && (
-        <section className="glass-panel rounded-2xl p-5 sm:p-7">
+        <section className="glass-panel rounded-2xl p-3.5 sm:p-6">
           {/* Header with Live "Day X of Y" Counter */}
           <div className="flex flex-col gap-4 border-b border-cyan-200/[0.1] pb-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -5280,11 +4727,7 @@ export function GoalsView({
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">
                     {activeGoal.steps.length}{' '}
-                    {activeGoal.cadence === 'phase'
-                      ? 'cycle days'
-                      : activeGoal.unit === 'weeks'
-                        ? 'weeks'
-                        : 'days total'}
+                    {activeGoal.unit === 'weeks' ? 'weeks' : 'days total'}
                   </span>
                   {activeGoal.startDate && activeGoal.endDate && (
                     <>
@@ -5297,7 +4740,7 @@ export function GoalsView({
                   )}
                 </div>
 
-                <h2 className="font-display mt-1.5 text-xl font-semibold text-slate-100 sm:text-2xl">
+                <h2 className="font-display mt-1.5 text-lg font-semibold text-slate-100 sm:text-2xl">
                   {activeGoal.title}
                 </h2>
               </div>
@@ -5349,8 +4792,17 @@ export function GoalsView({
 
                 <button
                   type="button"
+                  onClick={() => handleShareGoalWithFriend(activeGoal)}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300/30 bg-amber-400/[0.08] px-2.5 py-1.5 text-xs font-medium text-amber-100 hover:border-amber-300/60 hover:bg-amber-400/15"
+                >
+                  <Share2 className="h-3.5 w-3.5" />
+                  Share w/ Friend
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => handleToggleGoalSync(activeGoal.id)}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     syncedGoalIdSet.has(activeGoal.id)
                       ? 'bio-glow-chip'
                       : 'border-cyan-200/20 bg-cyan-400/[0.06] text-cyan-100 hover:border-cyan-300/45'
@@ -5363,10 +4815,10 @@ export function GoalsView({
                 <button
                   type="button"
                   onClick={() => setShowSplitter((v) => !v)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-3 py-1.5 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-cyan-200/20 bg-cyan-400/[0.06] px-2.5 py-1.5 text-xs font-medium text-cyan-100 hover:border-cyan-300/45"
                 >
                   <Wand2 className="h-3.5 w-3.5" />
-                  Auto-Divide Helper
+                  Auto-Divide
                 </button>
 
                 <button
@@ -5374,6 +4826,7 @@ export function GoalsView({
                   onClick={() => {
                     onUpdateGoals((prev) => prev.filter((g) => g.id !== activeGoal.id));
                     setActiveSelection('daily');
+                    setSharedCodePreview(null);
                   }}
                   aria-label={`Delete ${activeGoal.title}`}
                   className="cursor-pointer rounded-lg border border-rose-400/20 bg-rose-500/[0.07] p-2 text-rose-200/80 hover:bg-rose-500/20 hover:text-rose-100"
@@ -5383,24 +4836,25 @@ export function GoalsView({
               </div>
             </div>
 
-            {/* Today's Cycle Phase Callout (for Phase Goals) */}
-            {activeGoal.cadence === 'phase' && challengeDayInfo.phase && (
-              <div
-                className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
-                  PHASE_META[challengeDayInfo.phase].chipClass
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <HeartPulse className="h-4 w-4 shrink-0" />
-                  <span>
-                    Today is <strong>Cycle Day {challengeDayInfo.currentStepNumber}</strong> ·{' '}
-                    <strong>{PHASE_META[challengeDayInfo.phase].label} Phase</strong> (
-                    {PHASE_META[challengeDayInfo.phase].energy})
-                  </span>
-                </div>
-                <span className="opacity-85">
-                  {PHASE_META[challengeDayInfo.phase].suggestion}
+            {sharedCodePreview && (
+              <div className="flex flex-col gap-2 rounded-xl border border-amber-300/35 bg-amber-400/[0.07] p-3 text-xs sm:flex-row sm:items-center">
+                <span className="shrink-0 font-semibold text-amber-100">
+                  Friend Goal Code:
                 </span>
+                <input
+                  type="text"
+                  readOnly
+                  value={sharedCodePreview}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="bio-input min-w-0 flex-1 rounded-lg px-2.5 py-1 text-[11px] font-mono text-slate-200"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSharedCodePreview(null)}
+                  className="shrink-0 cursor-pointer text-[11px] text-slate-400 hover:text-slate-100"
+                >
+                  Hide
+                </button>
               </div>
             )}
 
@@ -5466,74 +4920,6 @@ export function GoalsView({
               </div>
             )}
 
-            {/* Phase Filter Tabs + Phase-Only "+1 Extra Day" Controls */}
-            {activeGoal.cadence === 'phase' && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPhaseFilter('all')}
-                      className={`cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                        phaseFilter === 'all'
-                          ? 'bio-glow-chip'
-                          : 'border-cyan-200/15 bg-slate-950/40 text-slate-300'
-                      }`}
-                    >
-                      All Phases ({activeGoal.steps.length})
-                    </button>
-                    {(['menstrual', 'follicular', 'ovulation', 'luteal'] as const).map((ph) => {
-                      const meta = PHASE_META[ph];
-                      const count = activeGoal.steps.filter((s) => s.phase === ph).length;
-                      return (
-                        <button
-                          key={ph}
-                          type="button"
-                          onClick={() => setPhaseFilter(ph)}
-                          className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                            phaseFilter === ph
-                              ? meta.chipClass
-                              : 'border-cyan-200/15 bg-slate-950/40 text-slate-300 hover:text-slate-100'
-                          }`}
-                        >
-                          <span className={`h-2 w-2 rounded-full ${meta.dotClass}`} />
-                          {meta.label} ({count})
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {phaseFilter !== 'all' && (
-                    <button
-                      type="button"
-                      onClick={() => handleAddExtraPhaseDay(activeGoal, phaseFilter)}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-300/45 bg-amber-400/15 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-400/25"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Add +1 {PHASE_META[phaseFilter].label} Day
-                    </button>
-                  )}
-                </div>
-
-                {phaseFilter === 'all' && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300/80">
-                    <span>Need an extra day in a phase (e.g. longer period or delayed cycle)?</span>
-                    {(['menstrual', 'follicular', 'ovulation', 'luteal'] as const).map((ph) => (
-                      <button
-                        key={ph}
-                        type="button"
-                        onClick={() => handleAddExtraPhaseDay(activeGoal, ph)}
-                        className="flex cursor-pointer items-center gap-1 rounded-md border border-cyan-200/20 bg-slate-950/60 px-2 py-0.5 text-[11px] font-medium text-cyan-100 hover:border-amber-300/45 hover:text-amber-100"
-                      >
-                        <Plus className="h-3 w-3" />
-                        1 {PHASE_META[ph].label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
             {/* Horizon Milestone Progress Track */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
@@ -5567,8 +4953,8 @@ export function GoalsView({
             {goalStats.allClear && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/45 bg-gradient-to-r from-cyan-400/15 to-amber-400/15 px-4 py-3">
                 <div className="flex items-center gap-2.5 text-sm font-semibold text-amber-100">
-                  <Trophy className="h-5 w-5 text-amber-300" />
-                  Challenge Conquered! Every saved item in &ldquo;{activeGoal.title}&rdquo; is cleared.
+                  <Check className="h-5 w-5 text-amber-300" />
+                  Challenge Completed! Every saved item in &ldquo;{activeGoal.title}&rdquo; is cleared.
                 </div>
                 <button
                   type="button"
@@ -5612,279 +4998,6 @@ export function GoalsView({
               </form>
             )}
           </div>
-
-          {/* Structured Cycle Phase Breakdown & Synced Flow Table (Monthly Phases Only) */}
-          {activeGoal.cadence === 'phase' && (() => {
-            const periodDays = activeGoal.phaseConfig?.periodLengthDays ?? 6;
-            const breakdown = computePhaseDayBreakdown(activeGoal.steps.length, periodDays);
-            return (
-              <div className="mt-5 rounded-xl border border-rose-300/25 bg-[#04111b]/80 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-rose-300/35 bg-rose-400/15 text-rose-200">
-                      <Table2 className="h-4 w-4" />
-                    </span>
-                    <div>
-                      <h3 className="text-sm font-semibold text-slate-100">
-                        Structured Cycle Phase Table &amp; Flow Log
-                      </h3>
-                      <p className="text-[11px] text-slate-400">
-                        First <strong className="text-rose-200">{periodDays} days</strong> are Menstrual, followed by calculated Follicular, Ovulation &amp; Luteal phases — edits sync live with Day Log &amp; Today&apos;s Daily Plan.
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleRecalculatePhasesFromPreviousCycle(activeGoal)}
-                      className="flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-300/40 bg-cyan-400/12 px-2.5 py-1 text-[11px] font-semibold text-cyan-100 hover:bg-cyan-400/22"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      Recalculate from Previous Cycle
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleAddNextMonthPredictedCycle(activeGoal)}
-                      className="flex cursor-pointer items-center gap-1 rounded-lg border border-amber-300/40 bg-amber-400/12 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-400/22"
-                    >
-                      <Plus className="h-3 w-3" />
-                      Add Next Month (w/ Dates)
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleStartNewCycleToday(activeGoal)}
-                      className="flex cursor-pointer items-center gap-1 rounded-lg border border-rose-300/40 bg-rose-400/15 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-400/25"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Period Started Today (New Day 1)
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowCycleTable((v) => !v)}
-                      className="flex cursor-pointer items-center gap-1 rounded-lg border border-cyan-200/20 bg-slate-950/55 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:border-cyan-300/45"
-                    >
-                      {showCycleTable ? (
-                        <>
-                          Hide Table <ChevronUp className="h-3.5 w-3.5" />
-                        </>
-                      ) : (
-                        <>
-                          Open Table ({activeGoal.steps.length}d){' '}
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                {showCycleTable && (
-                  <>
-                    {/* Previous Month Data & Predicted Next Cycle Strip */}
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-200/15 bg-slate-950/55 px-3 py-2 text-[11px] text-slate-300">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-cyan-200">
-                          Previous Month Data:
-                        </span>
-                        <span>
-                          Cycle{' '}
-                          <strong className="font-mono-tabular text-slate-100">
-                            {cycleAnalytics.detectedCycleDays}d
-                          </strong>
-                          {cycleAnalytics.previousCycleDays !== null && ' (logged)'}
-                        </span>
-                        <span>·</span>
-                        <span>
-                          Menstruation{' '}
-                          <strong className="font-mono-tabular text-rose-200">
-                            {cycleAnalytics.detectedPeriodDays}d
-                          </strong>
-                          {cycleAnalytics.previousPeriodDays !== null && ' (logged)'}
-                        </span>
-                      </div>
-                      {cycleAnalytics.nextPredictedStart && (
-                        <span className="font-mono-tabular text-amber-200">
-                          Predicted next Day 1:{' '}
-                          <strong>
-                            {formatIsoWithWeekday(cycleAnalytics.nextPredictedStart) ??
-                              cycleAnalytics.nextPredictedStart}
-                          </strong>
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Structured 4-Phase Range Cards (with Real Calendar Dates) */}
-                    <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-                      {(
-                        [
-                          { key: 'menstrual', range: breakdown.menstrual, tag: 'Confirmed Bleed' },
-                          { key: 'follicular', range: breakdown.follicular, tag: 'Rising Focus' },
-                          { key: 'ovulation', range: breakdown.ovulation, tag: 'Peak Clarity' },
-                          { key: 'luteal', range: breakdown.luteal, tag: 'Calm Review' },
-                        ] as const
-                      ).map((item) => {
-                        const meta = PHASE_META[item.key];
-                        const firstStep = activeGoal.steps[item.range.start - 1];
-                        const lastStep = activeGoal.steps[item.range.end - 1];
-                        const startIso = firstStep
-                          ? resolveStepDateIso(activeGoal, firstStep)
-                          : undefined;
-                        const endIso = lastStep
-                          ? resolveStepDateIso(activeGoal, lastStep)
-                          : undefined;
-                        const dateRangeLabel =
-                          startIso && endIso
-                            ? `${formatShortDate(startIso) ?? startIso} – ${formatShortDate(endIso) ?? endIso}`
-                            : null;
-                        return (
-                          <div
-                            key={item.key}
-                            className={`rounded-lg border px-3 py-2 text-xs ${meta.chipClass}`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="font-semibold">{meta.label}</span>
-                              <span className="font-mono-tabular font-bold">
-                                Days {item.range.start}–{item.range.end}
-                              </span>
-                            </div>
-                            {dateRangeLabel && (
-                              <p className="font-mono-tabular mt-0.5 text-[11px] font-medium opacity-95">
-                                {dateRangeLabel}
-                              </p>
-                            )}
-                            <p className="mt-0.5 text-[10px] opacity-85">
-                              {item.tag} · {meta.energy}
-                            </p>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    <div className="mt-3.5 max-h-80 overflow-auto rounded-lg border border-cyan-200/15 bg-slate-950/65 quiet-scroll">
-                    <table className="w-full border-collapse text-left text-xs">
-                      <thead className="sticky top-0 z-10 bg-[#051624] text-[11px] text-slate-300 shadow-sm">
-                        <tr className="border-b border-cyan-200/15">
-                          <th className="px-3 py-2 font-semibold">Day #</th>
-                          <th className="px-3 py-2 font-semibold">Date</th>
-                          <th className="px-3 py-2 font-semibold">Phase</th>
-                          <th className="px-3 py-2 font-semibold">Flow</th>
-                          <th className="px-3 py-2 font-semibold">Synced Note (Daily / Day Log)</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-cyan-200/[0.08]">
-                        {activeGoal.steps.map((step) => {
-                          const dateKey = resolveStepDateIso(activeGoal, step);
-                          const log = dateKey ? cycleLogs[dateKey] : undefined;
-                          const isCurrentDay =
-                            step.stepNumber === challengeDayInfo.currentStepNumber;
-                          const stepPhase = step.phase ?? 'menstrual';
-
-                          return (
-                            <tr
-                              key={step.stepNumber}
-                              className={
-                                isCurrentDay
-                                  ? 'bg-cyan-400/[0.09]'
-                                  : 'hover:bg-slate-900/50'
-                              }
-                            >
-                              <td className="font-mono-tabular whitespace-nowrap px-3 py-1.5 font-semibold text-slate-100">
-                                Day {step.stepNumber}
-                                {isCurrentDay && (
-                                  <span className="ml-1.5 rounded bg-cyan-400/25 px-1.5 py-0.5 text-[10px] text-cyan-100">
-                                    Today
-                                  </span>
-                                )}
-                              </td>
-                              <td className="font-mono-tabular whitespace-nowrap px-3 py-1.5 text-slate-300">
-                                {formatIsoWithWeekday(dateKey) ?? dateKey ?? `Cycle +${step.stepNumber - 1}`}
-                              </td>
-                              <td className="px-3 py-1.5">
-                                <select
-                                  aria-label={`Phase for Day ${step.stepNumber}`}
-                                  value={stepPhase}
-                                  onChange={(e) =>
-                                    handleUpdateStepPhase(
-                                      activeGoal,
-                                      step.stepNumber,
-                                      e.target.value as GoalPhaseKind
-                                    )
-                                  }
-                                  className="bio-input rounded px-2 py-1 text-[11px] font-medium text-slate-100"
-                                >
-                                  <option value="menstrual">Menstrual</option>
-                                  <option value="follicular">Follicular</option>
-                                  <option value="ovulation">Ovulation</option>
-                                  <option value="luteal">Luteal</option>
-                                </select>
-                              </td>
-                              <td className="px-3 py-1.5">
-                                {dateKey ? (
-                                  <select
-                                    aria-label={`Flow for ${dateKey}`}
-                                    value={log?.flow ?? 'none'}
-                                    onChange={(e) =>
-                                      onUpdateCycleLog(dateKey, (prev) => ({
-                                        ...prev,
-                                        dateKey,
-                                        flow: e.target.value as CycleFlowLevel,
-                                        updatedAt: Date.now(),
-                                      }))
-                                    }
-                                    className="bio-input rounded px-2 py-1 text-[11px] text-slate-100"
-                                  >
-                                    {FLOW_LEVEL_OPTIONS.map((opt) => (
-                                      <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                ) : (
-                                  <span className="text-[11px] text-slate-500">—</span>
-                                )}
-                              </td>
-                              <td className="px-3 py-1.5">
-                                {dateKey ? (
-                                  <div className="flex items-center gap-1.5">
-                                    <input
-                                      type="text"
-                                      value={log?.note ?? ''}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        onUpdateCycleLog(dateKey, (prev) => ({
-                                          ...prev,
-                                          dateKey,
-                                          note: val,
-                                          updatedAt: Date.now(),
-                                        }));
-                                      }}
-                                      placeholder="Add note (syncs to Daily & Day Log)..."
-                                      className="bio-input w-full min-w-[170px] rounded px-2 py-1 text-[11px] text-slate-100"
-                                    />
-                                    {log?.symptoms && log.symptoms.length > 0 && (
-                                      <span className="shrink-0 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-200">
-                                        {log.symptoms.join(', ')}
-                                      </span>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <span className="text-[11px] text-slate-500">—</span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                  </>
-                )}
-              </div>
-            );
-          })()}
 
           {/* Scope-Level Master Priorities & To-Do List + Drag into Days */}
           <div className="mt-5 rounded-xl border border-cyan-300/25 bg-[#04111b]/70 p-4">
@@ -6088,7 +5201,6 @@ export function GoalsView({
               const stepIso = resolveStepDateIso(activeGoal, step);
               const formattedDate =
                 formatIsoWithWeekday(stepIso) ?? formatShortDate(stepIso);
-              const phaseMeta = step.phase ? PHASE_META[step.phase] : null;
               const nextStepNum = activeGoal.steps[step.stepNumber]?.stepNumber;
               const isDropActive = dragOverStep === step.stepNumber;
 
@@ -6177,28 +5289,6 @@ export function GoalsView({
                           {formattedDate && (
                             <span className="font-mono-tabular font-medium text-slate-200">
                               {formattedDate}
-                            </span>
-                          )}
-                          {phaseMeta && (
-                            <span className="flex items-center gap-1 text-slate-300">
-                              <span
-                                className={`inline-block h-1.5 w-1.5 rounded-full ${phaseMeta.dotClass}`}
-                              />
-                              {phaseMeta.label}
-                            </span>
-                          )}
-                          {step.dateLabel &&
-                            cycleLogs[step.dateLabel] &&
-                            cycleLogs[step.dateLabel].flow !== 'none' && (
-                              <span className="rounded border border-rose-300/35 bg-rose-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-100">
-                                {FLOW_LEVEL_OPTIONS.find(
-                                  (f) => f.value === cycleLogs[step.dateLabel!].flow
-                                )?.label ?? cycleLogs[step.dateLabel].flow}
-                              </span>
-                            )}
-                          {step.dateLabel && cycleLogs[step.dateLabel]?.note?.trim() && (
-                            <span className="max-w-[190px] truncate rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] text-amber-200/90">
-                              {cycleLogs[step.dateLabel].note.trim()}
                             </span>
                           )}
 
@@ -6353,7 +5443,7 @@ export function GoalsView({
                                 <p className="text-[11px] text-amber-200/75">
                                   Missed {co.kind === 'todo' ? 'To-Do' : 'Priority'} from #
                                   {co.originStepNumber}
-                                  {coDone ? ' · Rescued (+65 XP)' : ' · Catch-up slot'}
+                                  {coDone ? ' · Completed' : ' · Catch-up slot'}
                                 </p>
                               </div>
                             </div>
@@ -6366,8 +5456,8 @@ export function GoalsView({
                                 }
                                 title={
                                   coDone
-                                    ? 'Rescued! (click to undo)'
-                                    : 'Complete Catch-Up (+65 XP)'
+                                    ? 'Completed! (click to undo)'
+                                    : 'Complete Catch-Up'
                                 }
                                 className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border transition-all ${
                                   coDone
@@ -6444,7 +5534,7 @@ export function GoalsView({
                           </p>
                           <p className="text-[11px] text-amber-200/75">
                             Missed from #{co.originStepNumber}
-                            {coDone ? ' · Rescued (+65 XP)' : ' · Final Catch-Up slot'}
+                            {coDone ? ' · Completed' : ' · Final Catch-Up slot'}
                           </p>
                         </div>
                       </div>
@@ -6476,25 +5566,14 @@ export function GoalsView({
             )}
 
             <div className="flex flex-wrap items-center gap-2.5 pt-2">
-              {activeGoal.cadence === 'phase' && phaseFilter !== 'all' ? (
-                <button
-                  type="button"
-                  onClick={() => handleAddExtraPhaseDay(activeGoal, phaseFilter)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-amber-300/45 bg-amber-400/[0.06] px-4 py-2 text-xs font-medium text-amber-100 transition-colors hover:bg-amber-400/15"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Add +1 Extra {PHASE_META[phaseFilter].label} Day
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleAppendStep(activeGoal)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-cyan-200/20 px-4 py-2 text-xs font-medium text-cyan-200/80 transition-colors hover:border-cyan-300/45 hover:bg-cyan-400/[0.06] hover:text-cyan-100"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Add #{activeGoal.steps.length + 1}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => handleAppendStep(activeGoal)}
+                className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-cyan-200/20 px-4 py-2 text-xs font-medium text-cyan-200/80 transition-colors hover:border-cyan-300/45 hover:bg-cyan-400/[0.06] hover:text-cyan-100"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add #{activeGoal.steps.length + 1}
+              </button>
             </div>
           </div>
         </section>
